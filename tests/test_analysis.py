@@ -154,3 +154,25 @@ def test_event_lag_default_respects_dataset():
 def test_onset_offset():
     tsv = np.array([10, 30, 55, 80])
     assert A.onset_offset(tsv + 2, tsv) == 2
+
+
+def test_phi1_tracks_planted_autocorrelation():
+    d, half = synthetic(effect=True)
+    res = A.contrast(d, d.event_bounds, half, order=1)
+    assert np.all(res['phi1_near'] > res['phi1_far'] + 0.2)      # planted: 0.9 near, 0.3 far
+
+
+def test_demean_removes_level_differences_between_windows():
+    rng = np.random.default_rng(0)
+    x = np.concatenate([rng.standard_normal(6) + lvl for lvl in rng.normal(0, 3, 80)])
+    wins = [(i, i + 6) for i in range(0, len(x), 6)]
+    raw = A.d2_of_windows(x, wins, 1, 2.0)
+    dm = A.d2_of_windows(x, wins, 1, 2.0, demean=True)
+    assert raw < dm          # level offsets look like slow fluctuation unless removed
+
+
+def test_window_sweep_rows():
+    d, _ = synthetic()
+    rows = A.window_sweep(d, {'A': d.event_bounds}, halves=(2, 3), order=1, n_null=5, progress=False,
+                          min_windows=10)
+    assert len(rows) == 4 and all('p_shift' in r for r in rows)

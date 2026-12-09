@@ -83,6 +83,14 @@ EVENT_LAG_S = None           # None: 4.5 s minus the lag the dataset's annotatio
 AR_ORDER    = None           # None: median AIC-best order, capped at 2 * HALF // 3 so that windows are at
                              # least three times the order. The same order is used in both threads
 SENS_ORDERS = (1, 2, 3, 4)   # AR orders for the sensitivity check (observed deltas only)
+DEMEAN_WINDOWS = False       # True: remove each window's own mean before fitting, so that differences in
+                             # level between windows do not count as slow fluctuation (False = as in
+                             # the original code, which z-scores all windows together)
+FAR_GAP     = None           # minimum TRs between a far window and the nearest boundary; None = HALF
+
+SWEEP_HALVES = (2, 3, 4)     # half-widths for the window-size sweep (windows of 4, 6, 8 TRs)
+SWEEP_ORDER  = 1             # one AR order for every half-width in the sweep, so they are comparable
+N_SWEEP_NULL = 50            # permutations per null in the sweep (group-level test only)
 N_NULL      = 100            # permutations per null; about 20-40 s each for 400 ROIs
 INTEGRATION = 'grid'         # 'grid' (fast) or 'quad' (as in the MATLAB code, about 8x slower)
 SEED        = 0
@@ -190,7 +198,7 @@ Both threads use one window length and one AR order. A far window needs at least
 ''')
 code(r'''
 if HALF is None:
-    HALF = A.common_half(list(THREADS.values()), data, HALF_MAX, MIN_WINDOWS)
+    HALF = A.common_half(list(THREADS.values()), data, HALF_MAX, MIN_WINDOWS, FAR_GAP)
 assert HALF > 0, 'no half-width leaves enough far windows in both threads'
 
 orders = A.select_order(data, max_order=8)
@@ -203,8 +211,8 @@ print(f'AIC-best orders across ROIs (1, 2, ...): {np.bincount(order_vals)[1:]}; 
       f'-> AR_ORDER = {AR_ORDER}')
 
 for name, b in THREADS.items():
-    near, far = A.windows(b, data, HALF)
-    all_len, far_len = A.interval_lengths(b, data, HALF)
+    near, far = A.windows(b, data, HALF, FAR_GAP)
+    all_len, far_len = A.interval_lengths(b, data, HALF, FAR_GAP)
     print(f'{name}: {len(near)} near, {len(far)} far windows; intervals between boundaries: median '
           f'{np.median(all_len) * data.tr:.0f} s over all {len(all_len)}, '
           f'{np.median(far_len) * data.tr:.0f} s over the {len(far_len)} that give far windows')
@@ -242,20 +250,24 @@ md(r'''
 Both threads call this, with `HALF` and `AR_ORDER`. It computes the observed contrast, both nulls, **two-sided** permutation p-values per ROI with FDR across ROIs, a two-sided group-level test of the median delta across ROIs against the null medians, and the control with the boundary-locked average response removed.
 ''')
 code(r'''
+KW = dict(integration=INTEGRATION, far_gap=FAR_GAP, demean=DEMEAN_WINDOWS)
+
+
 def run_thread(name, bounds):
-    near, far = A.windows(bounds, data, HALF)
+    near, far = A.windows(bounds, data, HALF, FAR_GAP)
     n = min(len(near), len(far))
     print(f'{name}: {len(bounds)} boundaries; windows of {2 * HALF} TRs; {len(near)} near and {len(far)} far '
           f'(balanced to {n} each); AR order {AR_ORDER}')
     if n < MIN_WINDOWS:
         print(f'  fewer than {MIN_WINDOWS} windows on one side: not run')
         return None
-    obs = A.contrast(data, bounds, HALF, AR_ORDER, integration=INTEGRATION, rng=SEED)
-    null_shift = A.null_deltas(data, bounds, 'shift', N_NULL, HALF, AR_ORDER, rng=SEED, integration=INTEGRATION)
-    null_phase = A.null_deltas(data, bounds, 'phase', N_NULL, HALF, AR_ORDER, rng=SEED + 1, integration=INTEGRATION)
+    obs = A.contrast(data, bounds, HALF, AR_ORDER, rng=SEED, **KW)
+    null_shift = A.null_deltas(data, bounds, 'shift', N_NULL, HALF, AR_ORDER, rng=SEED, **KW)
+    null_phase = A.null_deltas(data, bounds, 'phase', N_NULL, HALF, AR_ORDER, rng=SEED + 1, **KW)
     cleaned = A.remove_boundary_response(data, bounds, HALF)
-    ctrl = A.contrast(data, bounds, HALF, AR_ORDER, ts=cleaned, integration=INTEGRATION, rng=SEED)
+    ctrl = A.contrast(data, bounds, HALF, AR_ORDER, ts=cleaned, rng=SEED, **KW)
     res = dict(half=HALF, order=AR_ORDER, n_windows=n, near=obs['near'], far=obs['far'], delta=obs['delta'],
+               phi1_near=obs['phi1_near'], phi1_far=obs['phi1_far'],
                delta_no_evoked=ctrl['delta'], null_shift=null_shift, null_phase=null_phase,
                bounds=np.asarray(bounds))
     for k, null in (('shift', null_shift), ('phase', null_phase)):
@@ -272,6 +284,8 @@ def report(name, res):
     d = res['delta'][v]
     print(f"{name}: median delta {np.nanmedian(d):+.4f} bits/s; delta > 0 in {np.mean(d > 0):.0%} of ROIs; "
           f"without the evoked response {np.nanmedian(res['delta_no_evoked'][v]):+.4f}")
+    print(f"  first AR coefficient (lag-1 dependence), median across ROIs: near {np.nanmedian(res['phi1_near'][v]):.3f}, "
+          f"far {np.nanmedian(res['phi1_far'][v]):.3f}")
     for k in ('shift', 'phase'):
         q = res[f'q_{k}'][v]
         print(f"  {k} null: group median two-sided p = {res[f'group_p_{k}']:.3f}; ROIs at q < .05: "
@@ -292,7 +306,7 @@ def save(name, res):
     if res is None:
         return
     tag = f"{data.name}_{data.level}_{name}"
-    params = dict(HALF=HALF, HALF_MAX=HALF_MAX, MIN_WINDOWS=MIN_WINDOWS, EVENT_LAG_S=EVENT_LAG_S,
+    params = dict(HALF=HALF, HALF_MAX=HALF_MAX, DEMEAN_WINDOWS=DEMEAN_WINDOWS, FAR_GAP=FAR_GAP, MIN_WINDOWS=MIN_WINDOWS, EVENT_LAG_S=EVENT_LAG_S,
                   lag_used=lag_used, AR_ORDER=AR_ORDER, N_NULL=N_NULL, INTEGRATION=INTEGRATION, SEED=SEED,
                   N_ROIS=N_ROIS, FLAVOUR=FLAVOUR)
     np.savez_compressed(os.path.join(OUT_DIR, tag + '.npz'), labels=data.labels, params=str(params), **res)
@@ -340,6 +354,33 @@ plt.tight_layout(); plt.show()
 ''')
 
 md(r'''
+## Window size
+
+The same contrast at several window lengths, each with and without removing every window's own mean, at one AR order (`SWEEP_ORDER`) so that the rows are comparable. Shorter windows let far windows come from shorter events and states, and place near windows more tightly on the boundary, but each window holds fewer samples, which limits the AR order (order 1 needs at least 2 samples per window; a rule of thumb is a window of at least three times the order). With order 1, d2 is a fixed decreasing function of the first AR coefficient, so the table also gives that coefficient near and far: a negative delta means the signal is less autocorrelated near boundaries.
+
+Each row has its own group-level test against both nulls (`N_SWEEP_NULL` permutations). These are several looks at the same data, so read the table for consistency across rows rather than for the smallest p.
+''')
+code(r'''
+import pandas as pd
+sweep = pd.DataFrame(A.window_sweep(data, THREADS, SWEEP_HALVES, SWEEP_ORDER, n_null=N_SWEEP_NULL,
+                                    far_gap=FAR_GAP, min_windows=MIN_WINDOWS, rng=SEED,
+                                    integration=INTEGRATION, progress=False))
+pd.set_option('display.width', 160)
+print(sweep.round(4).to_string(index=False))
+sweep.to_csv(os.path.join(OUT_DIR, f'{data.name}_{data.level}_window_sweep_order{SWEEP_ORDER}.csv'), index=False)
+
+fig, axs = plt.subplots(1, 2, figsize=(11, 3.5), sharey=True)
+for ax, dm in zip(axs, (False, True)):
+    for name in THREADS:
+        r = sweep[(sweep.thread == name) & (sweep.demean == dm)]
+        ax.plot(r.window_s, r.median_delta, 'o-', label=name)
+    ax.axhline(0, c='k', lw=0.5)
+    ax.set(xlabel='window length (s)', title=f"each window demeaned: {dm}")
+axs[0].set_ylabel(f'median delta, AR order {SWEEP_ORDER} (bits/s)'); axs[0].legend()
+plt.tight_layout(); plt.show()
+''')
+
+md(r'''
 ## Sensitivity to the AR order
 
 The observed delta of both threads at each order in `SENS_ORDERS` (no nulls), with the same windows. Orders above `2 * HALF - 2` leave too few samples per window and are skipped. If the sign or size of the effect depends on the order, the result at `AR_ORDER` should not be read on its own.
@@ -348,7 +389,7 @@ code(r'''
 sens = {}
 use_orders = [o for o in SENS_ORDERS if o <= 2 * HALF - 2]
 for name, b in THREADS.items():
-    sens[name] = [np.nanmedian(A.contrast(data, b, HALF, o, integration=INTEGRATION, rng=SEED)['delta'][data.valid])
+    sens[name] = [np.nanmedian(A.contrast(data, b, HALF, o, rng=SEED, **KW)['delta'][data.valid])
                   for o in use_orders]
     print(name, {o: round(float(m), 4) for o, m in zip(use_orders, sens[name])})
 fig, ax = plt.subplots(figsize=(5, 3.5))

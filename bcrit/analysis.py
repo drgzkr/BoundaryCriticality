@@ -100,11 +100,11 @@ def windows(bounds, data, half, far_gap=None):
     return near, far
 
 
-def common_half(bounds_list, data, h_max, min_windows=20):
+def common_half(bounds_list, data, h_max, min_windows=20, far_gap=None):
     """Largest half-width (<= h_max) that leaves at least `min_windows` near and far windows for every
     boundary set in `bounds_list`, so that all threads use the same window length. 0 if none does."""
     for h in range(h_max, 0, -1):
-        if all(min(map(len, windows(b, data, h))) >= min_windows for b in bounds_list):
+        if all(min(map(len, windows(b, data, h, far_gap))) >= min_windows for b in bounds_list):
             return h
     return 0
 
@@ -155,19 +155,27 @@ def _per_roi_bounds(bounds, n_rois):
     return None
 
 
-def d2_of_windows(x, wins, order, tr, integration='grid', fit_method='YuleWalker'):
+def d2_of_windows(x, wins, order, tr, integration='grid', fit_method='YuleWalker', demean=False,
+                  return_kern=False):
+    """d2 of one AR model fitted across all windows of x. demean=True removes each window's own mean
+    first, so that differences in level between windows do not count as slow fluctuation (the original
+    code z-scores all segments together and keeps those differences)."""
     if not wins:
-        return np.nan
-    r = _d2.calc_db([x[s:e] for s, e in wins], order, tr, b=2, fit_method=fit_method, integration=integration)
-    return r.db if r.ok else np.nan
+        return (np.nan, None) if return_kern else np.nan
+    segs = [x[s:e] - x[s:e].mean() if demean else x[s:e] for s, e in wins]
+    r = _d2.calc_db(segs, order, tr, b=2, fit_method=fit_method, integration=integration)
+    db = r.db if r.ok else np.nan
+    return (db, r.kern) if return_kern else db
 
 
 def contrast(data, bounds, half, order, rois=None, far_gap=None, balance=True, ts=None,
-             integration='grid', rng=0):
+             integration='grid', rng=0, demean=False):
     """d2 near boundaries, d2 far from them, and delta = far - near for each ROI.
     Positive delta: closer to criticality near boundaries.
 
     ts   optional (n_rois, T) replacement for data.roi_ts (phase-randomised nulls, controls)
+    Also returns the first AR coefficient near and far (phi1); at order 1, d2 is a fixed decreasing
+    function of it, so phi1 says in plain terms what a difference in d2 is made of.
     """
     ts = data.roi_ts if ts is None else ts
     rois = np.where(data.valid)[0] if rois is None else np.asarray(rois)
@@ -177,14 +185,18 @@ def contrast(data, bounds, half, order, rois=None, far_gap=None, balance=True, t
         if balance:
             near, far = _balance(near, far, rng)
     out = dict(near=np.full(ts.shape[0], np.nan), far=np.full(ts.shape[0], np.nan),
-               n_near=np.zeros(ts.shape[0], int), n_far=np.zeros(ts.shape[0], int))
+               n_near=np.zeros(ts.shape[0], int), n_far=np.zeros(ts.shape[0], int),
+               phi1_near=np.full(ts.shape[0], np.nan), phi1_far=np.full(ts.shape[0], np.nan))
     for r in rois:
         if per_roi is not None:
             near, far = windows(per_roi[r], data, half, far_gap)
             if balance:
                 near, far = _balance(near, far, rng)
-        out['near'][r] = d2_of_windows(ts[r], near, order, data.tr, integration)
-        out['far'][r] = d2_of_windows(ts[r], far, order, data.tr, integration)
+        for side, w in (('near', near), ('far', far)):
+            db, k = d2_of_windows(ts[r], w, order, data.tr, integration, demean=demean, return_kern=True)
+            out[side][r] = db
+            if k is not None:
+                out[f'phi1_{side}'][r] = k[0]
         out['n_near'][r], out['n_far'][r] = len(near), len(far)
     out['delta'] = out['far'] - out['near']
     return out
@@ -250,6 +262,35 @@ def null_deltas(data, bounds, kind, n, half, order, rois=None, rng=0, progress=T
             raise ValueError("kind must be 'shift' or 'phase'")
         out.append(res['delta'])
     return np.vstack(out)
+
+
+def window_sweep(data, threads, halves, order, n_null=50, demean_options=(False, True), far_gap=None,
+                 min_windows=20, rng=0, integration='grid', progress=True):
+    """Observed contrast and group-level nulls for each half-width, demeaning option and thread, at one
+    AR order. Returns a list of dicts, one row per setting."""
+    rows = []
+    valid = data.valid
+    for half in halves:
+        for demean in demean_options:
+            for name, b in threads.items():
+                near, far = windows(b, data, half, far_gap)
+                n = min(len(near), len(far))
+                row = dict(thread=name, half=half, window_s=2 * half * data.tr, demean=demean, order=order,
+                           n_near=len(near), n_far=len(far))
+                if n < min_windows or order > 2 * half - 1:
+                    rows.append(row)
+                    continue
+                kw = dict(far_gap=far_gap, integration=integration, demean=demean)
+                obs = contrast(data, b, half, order, rng=rng, **kw)
+                row.update(median_delta=float(np.nanmedian(obs['delta'][valid])),
+                           share_positive=float(np.mean(obs['delta'][valid] > 0)),
+                           phi1_near=float(np.nanmedian(obs['phi1_near'][valid])),
+                           phi1_far=float(np.nanmedian(obs['phi1_far'][valid])))
+                for kind in ('shift', 'phase'):
+                    null = null_deltas(data, b, kind, n_null, half, order, rng=rng, progress=progress, **kw)
+                    _, row[f'p_{kind}'], _ = group_test(obs['delta'], null, valid)
+                rows.append(row)
+    return rows
 
 
 def p_greater(obs, null):
