@@ -67,11 +67,47 @@ def _gather(ts, starts, L):
     return ts[:, idx]
 
 
-def phi1_windows(W, demean=False):
+CLEAN_MODES = ('none', 'demean', 'detrend', 'step')
+
+
+def clean_windows(W, mode='none', step_pos=None):
+    """Remove slow structure from every window before fitting. W is (n_rois, n_win, L).
+    'none'     as the original code (all windows z-scored together)
+    'demean'   each window's own mean
+    'detrend'  each window's own straight line
+    'step'     the mean on each side of step_pos separately (a level step at that index); windows where
+               step_pos is outside 1..L-1 are only demeaned. step_pos is one index for all windows or one
+               per window.
+    Every option removes the same number of degrees of freedom from near and far windows when called
+    the same way on both, so the small-sample bias it introduces is the same on both sides."""
+    if mode in (None, 'none'):
+        return W
+    L = W.shape[2]
+    if mode == 'demean':
+        return W - W.mean(2, keepdims=True)
+    if mode == 'detrend':
+        t = np.arange(L) - (L - 1) / 2
+        slope = (W * t).sum(2, keepdims=True) / (t ** 2).sum()
+        return W - W.mean(2, keepdims=True) - slope * t
+    if mode == 'step':
+        pos = np.broadcast_to(np.asarray(step_pos if step_pos is not None else -1), (W.shape[1],))
+        out = W - W.mean(2, keepdims=True)
+        idx = np.arange(L)
+        for p in np.unique(pos):
+            if 0 < p < L:
+                sel = pos == p
+                left, right = W[:, sel, :p], W[:, sel, p:]
+                out[:, sel, :p] = left - left.mean(2, keepdims=True)
+                out[:, sel, p:] = right - right.mean(2, keepdims=True)
+        return out
+    raise ValueError(f'mode must be one of {CLEAN_MODES}')
+
+
+def phi1_windows(W, demean=False, clean=None, step_pos=None):
     """Pooled lag-1 Yule-Walker coefficient per ROI from windows W (n_rois, n_win, L), as yw_ar computes
-    it after calc_db's joint z-scoring (and optional per-window demeaning)."""
-    if demean:
-        W = W - W.mean(2, keepdims=True)
+    it after calc_db's joint z-scoring, with optional cleaning of each window first (clean_windows;
+    demean=True is the same as clean='demean')."""
+    W = clean_windows(W, clean if clean is not None else ('demean' if demean else 'none'), step_pos)
     flat = W.reshape(W.shape[0], -1)
     mu = flat.mean(1)[:, None, None]
     sd = flat.std(1, ddof=1)[:, None, None]
@@ -82,10 +118,11 @@ def phi1_windows(W, demean=False):
 # --------------------------------------------------------------------------------------------------
 # Profiles
 # --------------------------------------------------------------------------------------------------
-def profile(data, bounds, offsets, half, ts=None, demean=False, stay_within=True, rois=None):
+def profile(data, bounds, offsets, half, ts=None, demean=False, stay_within=True, rois=None, clean=None):
     """Per offset and ROI: phi1 and d2 (order 1), the mean level of the windows (the boundary-locked
     response), the variance within windows (each window around its own mean), and the variance of the
-    window means (between windows). Also the number of windows per offset."""
+    window means (between windows). Also the number of windows per offset. With clean='step', the step
+    is removed at the boundary's position in each window (half - offset), where it falls inside."""
     ts = data.roi_ts if ts is None else ts
     rois = np.where(data.valid)[0] if rois is None else np.asarray(rois)
     X = ts[rois]
@@ -99,7 +136,7 @@ def profile(data, bounds, offsets, half, ts=None, demean=False, stay_within=True
         if len(st) < 3:
             continue
         W = _gather(X, st, L)
-        out['phi1'][i] = phi1_windows(W, demean)
+        out['phi1'][i] = phi1_windows(W, demean, clean, step_pos=half - k)
         out['d2'][i] = d2_order1(out['phi1'][i], data.tr)
         m = W.mean(2)
         out['level'][i] = m.mean(1)
@@ -248,3 +285,60 @@ def fc_near_far_null(data, bounds, half, n, rng=0, **kw):
     rng = np.random.default_rng(rng)
     return np.stack([fc_near_far(data, shift_bounds(bounds, data, int(rng.integers(2 ** 31))), half,
                                  rng=int(rng.integers(2 ** 31)), **kw)[0] for _ in range(n)])
+
+
+# --------------------------------------------------------------------------------------------------
+# Vectorised near/far contrast at order 1, with window cleaning
+# --------------------------------------------------------------------------------------------------
+def contrast1(data, bounds, half, ts=None, clean='none', far_gap=None, rng=0, rois=None):
+    """The near/far contrast of analysis.contrast at AR order 1, vectorised over ROIs, with any window
+    cleaning. Near windows have the boundary at their centre; far windows get the same cleaning with
+    the step placed at their centre, so both sides lose the same degrees of freedom. Returns delta
+    (d2 far - near, bits/s) and phi1 near and far per ROI (NaN for ROIs without data)."""
+    from .analysis import windows, _balance
+    ts = data.roi_ts if ts is None else ts
+    rois = np.where(data.valid)[0] if rois is None else np.asarray(rois)
+    near, far = windows(bounds, data, half, far_gap)
+    near, far = _balance(near, far, rng)
+    out = {k: np.full(ts.shape[0], np.nan) for k in ('phi1_near', 'phi1_far', 'delta')}
+    if not near:
+        return out
+    X = ts[rois]
+    for side, w in (('near', near), ('far', far)):
+        st = np.array([a for a, _ in w])
+        out[f'phi1_{side}'][rois] = phi1_windows(_gather(X, st, 2 * half), clean=clean, step_pos=half)
+    out['delta'] = d2_order1(out['phi1_far'], data.tr) - d2_order1(out['phi1_near'], data.tr)
+    out['n'] = len(near)
+    return out
+
+
+def contrast1_null(data, bounds, half, kind, n, rng=0, ts=None, **kw):
+    """(n, n_rois) null deltas for contrast1: kind 'shift' (boundaries moved) or 'phase'."""
+    from .analysis import phase_randomise
+    rng = np.random.default_rng(rng)
+    out = []
+    for _ in range(n):
+        seed = int(rng.integers(2 ** 31))
+        if kind == 'shift':
+            out.append(contrast1(data, shift_bounds(bounds, data, seed), half, ts=ts, rng=seed, **kw)['delta'])
+        else:
+            out.append(contrast1(data, bounds, half, ts=phase_randomise(data, seed, ts=ts), rng=seed, **kw)['delta'])
+    return np.vstack(out)
+
+
+# --------------------------------------------------------------------------------------------------
+# Summaries of event-locked curves
+# --------------------------------------------------------------------------------------------------
+def phase_stat(curve, offsets, phase, baseline_from=6, null=None):
+    """Mean of curve over the offsets in `phase` (TRs, inclusive range) minus its mean over offsets with
+    |k| >= baseline_from, and a two-sided p against the same statistic for each null curve."""
+    offsets = np.asarray(offsets)
+    sel = (offsets >= phase[0]) & (offsets <= phase[1])
+    base = np.abs(offsets) >= baseline_from
+    stat = lambda c: np.nanmean(c[..., sel], -1) - np.nanmean(c[..., base], -1)
+    s = float(stat(np.asarray(curve)))
+    if null is None:
+        return s, np.nan
+    ns = stat(np.asarray(null))
+    p = min(1.0, 2 * min((1 + np.sum(ns >= s)) / (1 + len(ns)), (1 + np.sum(ns <= s)) / (1 + len(ns))))
+    return s, p

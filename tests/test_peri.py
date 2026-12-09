@@ -78,3 +78,76 @@ def test_fc_near_far_shapes():
     assert diff.shape == (3, 3) and names == ['Vis', 'Default', 'Cont']
     null = P.fc_near_far_null(d, d.event_bounds, half, 3)
     assert null.shape == (3, 3, 3)
+
+
+def test_clean_modes_remove_what_they_say():
+    rng = np.random.default_rng(0)
+    L = 8
+    t = np.arange(L)
+    W = np.stack([np.stack([2.0 + 0.5 * t, np.where(t < 4, -1.0, 3.0)])])      # (1 roi, 2 windows, L)
+    assert np.allclose(P.clean_windows(W, 'demean').mean(2), 0)
+    assert np.allclose(P.clean_windows(W, 'detrend')[0, 0], 0)                  # a line is removed entirely
+    assert np.allclose(P.clean_windows(W, 'step', step_pos=4)[0, 1], 0)         # a step is removed entirely
+    assert np.allclose(P.clean_windows(W, 'step', step_pos=-1), P.clean_windows(W, 'demean'))
+
+
+def test_cleaned_phi_matches_calc_db_on_cleaned_segments():
+    d, half = synthetic(effect=True)
+    st = P.offset_starts(d.event_bounds, d, 0, half)
+    W = P._gather(d.roi_ts, st, 2 * half)
+    for mode in ('detrend', 'step'):
+        phi = P.phi1_windows(W, clean=mode, step_pos=half)
+        C = P.clean_windows(W, mode, half)
+        ref = d2.calc_db(list(C[0]), 1, d.tr, integration='grid')
+        assert np.isclose(phi[0], ref.kern[0], atol=1e-10)
+
+
+def test_contrast1_matches_analysis_contrast():
+    d, half = synthetic(effect=True)
+    a = A.contrast(d, d.event_bounds, half, 1, rng=0)
+    for clean, demean in (('none', False), ('demean', True)):
+        b = P.contrast1(d, d.event_bounds, half, clean=clean, rng=0)
+        a = A.contrast(d, d.event_bounds, half, 1, rng=0, demean=demean)
+        assert np.allclose(a['phi1_near'], b['phi1_near'], atol=1e-10)
+        assert np.allclose(a['delta'], b['delta'], rtol=1e-3, atol=1e-5)
+
+
+def test_step_removal_kills_a_planted_step_effect():
+    # level steps at boundaries (random direction), white noise otherwise: raw near windows look persistent
+    # after demeaning, but not once the step is removed
+    rng = np.random.default_rng(1)
+    T, n = 600, 5
+    b = np.arange(30, T - 30, 30)
+    lv = np.zeros(T)
+    for x in b:
+        lv[x:] += rng.choice([-2, 2])
+    runs = [lv[None, :] * rng.choice([-1, 1], (n, 1)) + rng.standard_normal((n, T))]
+    from bcrit.data import from_arrays
+    d = from_arrays('steps', 2.0, runs, [b])
+    dm = P.contrast1(d, d.event_bounds, 4, clean='demean')
+    stp = P.contrast1(d, d.event_bounds, 4, clean='step')
+    assert np.all(dm['phi1_near'] > dm['phi1_far'] + 0.2)
+    assert np.all(np.abs(stp['phi1_near'] - stp['phi1_far']) < 0.15)
+
+
+def test_phase_stat():
+    offs = np.arange(-8, 9)
+    c = np.where(np.abs(offs) <= 1, 5.0, 1.0)
+    s, p = P.phase_stat(c, offs, (-1, 1), null=np.random.default_rng(0).normal(1, 0.1, (99, len(offs))))
+    assert np.isclose(s, 4.0) and p <= 0.02
+
+
+def test_subject_summary_and_sign_flip(tmp_path):
+    from bcrit import subjects as S
+    d, half = synthetic(effect=True, n_rois=14)
+    nets = np.repeat(['Vis', 'SomMot', 'DorsAttn', 'SalVentAttn', 'Limbic', 'Cont', 'Default'], 2)
+    d.labels = np.array([f'7Networks_LH_{n}_{k}' for k, n in enumerate(nets)])
+    out = S.summarise(d, {'A': d.event_bounds}, half=4, offsets=np.arange(-6, 7), n_null=5)
+    r = out['A']
+    assert set(f'delta_{c}' for c in P.CLEAN_MODES) <= set(r)
+    assert r['phi_none'].shape == (13,) and r['rss'].shape == (13,)
+    assert r['phi_none'][6] > 0.2                       # planted persistence at the boundary, beyond the null
+    m, p, n = S.sign_flip(np.array([1.0, 1.2, 0.9, 1.1, 1.05, 0.95, 1.0, 1.1]))
+    assert m > 0.9 and p < 0.02 and n == 8
+    m, p, n = S.sign_flip(np.random.default_rng(0).normal(0, 1, (12, 3)))
+    assert np.all(p > 0.01)

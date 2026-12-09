@@ -14,7 +14,10 @@ Project notes (question, plan, decisions, log): Obsidian vault, `Projects/Bounda
 | `bcrit/data.py` | Every dataset as one `BoundaryData` (ROI x time, runs, event boundaries); StudyForrest loader, Sherlock stub, `from_arrays` and `from_niftis` for any other data |
 | `bcrit/analysis.py` | Boundary lags, GSBS boundaries, near and far windows, the d2 contrast, shift and phase-randomised nulls, FDR, evoked-response control, feasibility checks |
 | `bcrit/surface.py` | Parcel values on the inflated fsaverage5 surface through Schaefer's surface annotations (exact, unlike projecting the volumetric atlas) |
+| `bcrit/peri.py` | Around boundaries: persistence profiles (vectorised AR(1)), window cleaning (demean, detrend, step removal), variance, co-fluctuation and network FC, global-component removal |
+| `bcrit/subjects.py` | Single subjects: cached loading, state boundaries (reusing earlier GSBS fits where they fit), null-corrected summaries, sign-flip tests |
 | `notebooks/boundary_criticality.ipynb` | The analysis on Colab: feasibility, thread A (event boundaries), thread B (neural state boundaries), comparison |
+| `notebooks/single_subjects.ipynb` | The same analyses per StudyForrest subject, tested across subjects (resumable: finished subjects are loaded) |
 | `notebooks/build_notebook.py` | Writes the notebook from Python source (`python notebooks/build_notebook.py notebooks/boundary_criticality.ipynb`); edit either, but keep them in step |
 | `tests/` | `pytest`: internal checks of the port, and the analysis on synthetic data with and without a planted effect |
 

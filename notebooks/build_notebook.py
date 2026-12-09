@@ -80,8 +80,8 @@ HALF_MAX    = 5
 MIN_WINDOWS = 20             # fewer near or far windows than this and a thread is not run
 EVENT_LAG_S = None           # None: 4.5 s minus the lag the dataset's annotations already contain
                              # (StudyForrest's contain it, so 0 there); or a number in seconds
-AR_ORDER    = None           # None: median AIC-best order, capped at 2 * HALF // 3 so that windows are at
-                             # least three times the order. The same order is used in both threads
+AR_ORDER    = 1              # 1: the order at which d2 reliably orders timescales in windows this short
+                             # (feasibility section). None: median AIC-best order, capped at 2 * HALF // 3
 SENS_ORDERS = (1, 2, 3, 4)   # AR orders for the sensitivity check (observed deltas only)
 DEMEAN_WINDOWS = False       # True: remove each window's own mean before fitting, so that differences in
                              # level between windows do not count as slow fluctuation (False = as in
@@ -97,6 +97,11 @@ PROFILE_HALF    = 2          # window half-width for the profiles (windows of 4 
 STAY_WITHIN     = True       # profile windows may not reach the neighbouring boundary
 N_PROFILE_NULL  = 500        # shifted-boundary permutations for profiles, variance and co-fluctuation
 PROFILE_DATA    = 'raw'      # 'raw', or 'no_pc1': with the global anticorrelated component regressed out
+
+STEP_HALVES  = (3, 4)        # half-widths for the step-removed contrast (a step needs a few samples per side)
+STEP_PROFILE_HALF = 4        # half-width for the step-removed persistence profile
+N_STEP_NULL  = 500           # permutations for the step-removed contrast and profile
+TRANSITION_PHASES = {'drop': (-1, 0), 'surge': (2, 3)}   # TR offsets summarised in the transition section
 N_NULL      = 100            # permutations per null; about 20-40 s each for 400 ROIs
 INTEGRATION = 'grid'         # 'grid' (fast) or 'quad' (as in the MATLAB code, about 8x slower)
 SEED        = 0
@@ -572,6 +577,120 @@ plt.tight_layout(); plt.show()
 ''')
 
 md(r'''
+## Persistence with the step removed
+
+The profiles above show a level step at boundaries, which dominates every near-versus-far comparison. Here each window is cleaned before fitting, in four ways, and the order-1 contrast is recomputed (vectorised, `P.contrast1`, checked against the main contrast in the tests):
+
+- `none`: as the original code;
+- `demean`: each window's own mean removed;
+- `detrend`: each window's straight line removed;
+- `step`: the mean on each side of the boundary removed separately, so a level step at the boundary is gone. Far windows get the same treatment with the step placed at their centre, so both sides lose the same degrees of freedom and the same small-sample bias.
+
+If proximity to criticality differs around boundaries beyond the step itself, it should survive `step`. The step-removed persistence profile follows (windows of `2 * STEP_PROFILE_HALF` TRs, with the step removed at the boundary's position in each window).
+''')
+code(r'''
+rows = []
+for half in STEP_HALVES:
+    for name, b in THREADS.items():
+        for c in P.CLEAN_MODES:
+            obs = P.contrast1(data, b, half, clean=c, rng=SEED)
+            row = dict(thread=name, half=half, window_s=2 * half * data.tr, clean=c, n=obs.get('n', 0),
+                       median_delta=np.nanmedian(obs['delta'][data.valid]),
+                       share_positive=np.mean(obs['delta'][data.valid] > 0),
+                       phi1_near=np.nanmedian(obs['phi1_near'][data.valid]),
+                       phi1_far=np.nanmedian(obs['phi1_far'][data.valid]))
+            for kind in ('shift', 'phase'):
+                if row['n'] < MIN_WINDOWS:
+                    row[f'p_{kind}'] = np.nan
+                    continue
+                null = P.contrast1_null(data, b, half, kind, N_STEP_NULL, rng=SEED, clean=c)
+                _, row[f'p_{kind}'], _ = A.group_test(obs['delta'], null, data.valid)
+            rows.append(row)
+step_table = pd.DataFrame(rows)
+print(step_table.round(4).to_string(index=False))
+step_table.to_csv(os.path.join(OUT_DIR, f'{data.name}_{data.level}_step_removed_contrast.csv'), index=False)
+
+fig, axs = plt.subplots(1, len(STEP_HALVES), figsize=(6 * len(STEP_HALVES), 3.5), sharey=True)
+for ax, half in zip(np.atleast_1d(axs), STEP_HALVES):
+    for k, name in enumerate(THREADS):
+        r = step_table[(step_table.half == half) & (step_table.thread == name)]
+        x = np.arange(len(P.CLEAN_MODES)) + (k - 0.5) * 0.35
+        ax.bar(x, r.median_delta, 0.35, label=name)
+        for xi, (_, rr) in zip(x, r.iterrows()):
+            if rr.p_shift < .05 and rr.p_phase < .05:
+                ax.text(xi, rr.median_delta, '*', ha='center', va='bottom' if rr.median_delta > 0 else 'top')
+    ax.axhline(0, c='k', lw=0.5); ax.set_xticks(range(len(P.CLEAN_MODES))); ax.set_xticklabels(P.CLEAN_MODES)
+    ax.set_title(f'windows of {2 * half * data.tr:.0f} s (* p < .05 under both nulls)')
+np.atleast_1d(axs)[0].set_ylabel('median delta, order 1 (bits/s)'); np.atleast_1d(axs)[0].legend()
+plt.tight_layout(); plt.show()
+''')
+code(r'''
+fig, axs = plt.subplots(1, 2, figsize=(13, 3.5), sharey=True)
+for ax, (name, b) in zip(axs, THREADS.items()):
+    obs = P.profile(data, b, PROFILE_OFFSETS, STEP_PROFILE_HALF, clean='step', stay_within=STAY_WITHIN)
+    null = P.profile_null(data, b, PROFILE_OFFSETS, STEP_PROFILE_HALF, N_STEP_NULL, rng=SEED, clean='step',
+                          stay_within=STAY_WITHIN)
+    m = np.nanmedian(obs['phi1'], 1)
+    lo, hi = np.nanpercentile(null['phi1'], [2.5, 97.5], axis=0)
+    ax.fill_between(PROFILE_OFFSETS * data.tr, lo, hi, color='0.85', label='shifted boundaries, 95%')
+    ax.plot(PROFILE_OFFSETS * data.tr, m, 'o-', ms=3, c='C0' if name == 'A_events' else 'C1', label='observed')
+    ax.axvline(0, c='k', lw=0.5)
+    stat, pp = P.pre_post(m, PROFILE_OFFSETS, null['phi1'])
+    ax.set(title=f'{name}: step removed, pre - post = {stat:+.3g}, p = {pp:.3f}', xlabel='time from boundary (s)')
+axs[0].set_ylabel('lag-1 coefficient φ (median across regions)'); axs[0].legend(fontsize=7)
+plt.tight_layout(); plt.show()
+''')
+
+md(r'''
+## Transition dynamics
+
+What a transition looks like in brain-wide coupling. The global co-fluctuation amplitude (RSS over all region pairs) and the network-pair co-fluctuation are averaged at each offset from the boundaries, with and without the global component (PC1), against shifted boundaries. The table summarises two phases relative to the baseline (offsets at least 6 TRs away): `drop` and `surge`, as set in `TRANSITION_PHASES` (TR offsets), with two-sided p against the null.
+''')
+code(r'''
+versions = {'raw': None, 'no_pc1': ts_nopc1}
+rows = []
+fig, axs = plt.subplots(2, 2, figsize=(13, 6.5), sharex=True)
+for col, (vname, vts) in enumerate(versions.items()):
+    E_v, rss_v, net_v = P.cofluctuation(data, vts)
+    for row_i, (name, b) in enumerate(THREADS.items()):
+        obs = P.event_locked(rss_v, b, data, PROFILE_OFFSETS)
+        null = P.event_locked_null(rss_v, b, data, PROFILE_OFFSETS, N_PROFILE_NULL, rng=SEED)
+        lo, hi = np.percentile(null, [2.5, 97.5], axis=0)
+        ax = axs[row_i, col]
+        ax.fill_between(PROFILE_OFFSETS * data.tr, lo, hi, color='0.85')
+        ax.plot(PROFILE_OFFSETS * data.tr, obs, 'o-', ms=3, c='C0' if name == 'A_events' else 'C1')
+        ax.axvline(0, c='k', lw=0.5); ax.set_title(f'{name}, {vname}: global co-fluctuation (RSS)', fontsize=9)
+        row = dict(thread=name, data=vname)
+        for ph, rng_ in TRANSITION_PHASES.items():
+            row[ph], row[f'p_{ph}'] = P.phase_stat(obs, PROFILE_OFFSETS, rng_, null=null)
+        rows.append(row)
+for ax in axs[1]:
+    ax.set_xlabel('time from boundary (s)')
+plt.tight_layout(); plt.show()
+transition_table = pd.DataFrame(rows)
+print(transition_table.round(4).to_string(index=False))
+transition_table.to_csv(os.path.join(OUT_DIR, f'{data.name}_{data.level}_transition_rss.csv'), index=False)
+''')
+code(r'''
+# network-pair co-fluctuation without the global component, z against shifted boundaries
+E_v, rss_v, net_v = P.cofluctuation(data, ts_nopc1)
+iu = np.triu_indices(len(net_v), 1)
+pair_names = [f'{net_v[i]}-{net_v[j]}' for i, j in zip(*iu)]
+fig, axs = plt.subplots(1, 2, figsize=(14, 5))
+for ax, (name, b) in zip(axs, THREADS.items()):
+    pairs = E_v[iu[0], iu[1]]
+    obs = P.event_locked(pairs, b, data, PROFILE_OFFSETS)
+    null = P.event_locked_null(pairs, b, data, PROFILE_OFFSETS, N_PROFILE_NULL, rng=SEED)
+    z = (obs - null.mean(0)) / null.std(0)
+    im = ax.imshow(z, aspect='auto', cmap='RdBu_r', vmin=-4, vmax=4,
+                   extent=[PROFILE_OFFSETS[0] * data.tr - 1, PROFILE_OFFSETS[-1] * data.tr + 1, len(pair_names) - 0.5, -0.5])
+    ax.set_yticks(range(len(pair_names))); ax.set_yticklabels(pair_names, fontsize=6)
+    ax.axvline(0, c='k', lw=0.5); ax.set(title=f'{name}: network-pair co-fluctuation, PC1 removed (z)', xlabel='time from boundary (s)')
+    plt.colorbar(im, ax=ax, fraction=0.03)
+plt.tight_layout(); plt.show()
+''')
+
+md(r'''
 ### On the brain
 
 The delta of each thread on the inflated fsaverage5 surface, lateral and medial views of both hemispheres. Parcel values are painted through Schaefer's own surface annotations (`bcrit/surface.py`), which put every vertex in the right parcel; projecting the volumetric atlas onto the surface would mislabel about 28% of vertices. Red: closer to criticality near boundaries. The colour scale is symmetric and set at the 99th percentile of |delta|, so a single extreme parcel does not wash out the map; the title says how many parcels lie beyond it. Subcortical parcels have no surface and are not shown.
@@ -589,7 +708,7 @@ md(r'''
 
 - **Local and global states** within thread B: boundaries from GSBS per region (local) next to the whole-brain fit above (global). Existing single-subject GSBS results on Drive are listed in the project plan.
 - **Sherlock**: finish `load_sherlock` in `bcrit/data.py` once the group-average file is located.
-- **Single subjects**: set `LEVEL = 'sub-01'` etc. and loop; summarise across subjects with a sign-flip test on the per-subject median delta.
+- **Single subjects**: see `notebooks/single_subjects.ipynb`.
 - **Single subjects and Sherlock** for the profile, variance and connectivity analyses as well.
 ''')
 
