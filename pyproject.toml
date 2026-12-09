@@ -1,0 +1,17 @@
+[project]
+name = "bcrit"
+version = "0.1.0"
+description = "Proximity to criticality (d2) around event and neural state boundaries in fMRI"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "matplotlib", "pandas", "tqdm"]
+
+[project.optional-dependencies]
+data = ["nilearn", "statesegmentation @ git+https://github.com/drgzkr/statesegmentation"]
+test = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["bcrit"]
