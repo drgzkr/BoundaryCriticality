@@ -70,8 +70,9 @@ def test_units_scale_with_deltaT():
 
 def test_error_bars_need_mle():
     x = d2.simulate_ar([0.7, 0.1], 5000, rng=5)
-    with pytest.raises(ValueError):
-        d2.calc_db(x, 2, 1.0, with_err_bars=True)
+    with pytest.warns(UserWarning):                  # as in calc_db.m: d_b returned, flagged, no error bars
+        r = d2.calc_db(x, 2, 1.0, with_err_bars=True)
+    assert np.isfinite(r.db) and np.isnan(r.sddb) and not r.ok
     r = d2.calc_db(x, 2, 1.0, fit_method='MaxLikelihood', with_err_bars=True)
     assert r.ok and np.isfinite(r.sddb) and r.sddb > 0
 
@@ -80,3 +81,38 @@ def test_explosive_detection():
     assert d2.explosive([1.1])
     assert not d2.explosive([0.5])
     assert not d2.explosive([1.0])          # a critical model has a root on the unit circle
+
+
+def test_zero_kernel_is_not_explosive():
+    assert not d2.explosive([0.0, 0.0])
+
+
+def test_flat_list_is_one_series():
+    x = list(d2.simulate_ar([0.6], 3000, rng=7))
+    assert np.isclose(d2.calc_db(x, 1, 1.0).db, d2.calc_db(np.array(x), 1, 1.0).db)
+
+
+def test_free_roots_drop_the_forced_root():
+    rng = np.random.default_rng(0)
+    for b in (2, 4, 6):
+        k = d2.beta_lift(rng.normal(0, 0.1, 6 - b // 2), b)
+        assert len(d2._free_roots(k, b)) == len(k) - b // 2
+
+
+@pytest.mark.parametrize('b', [4, 6])
+def test_higher_manifolds_converge(b):
+    rng = np.random.default_rng(b)
+    done = 0
+    while done < 8:
+        k = rng.normal(0, 0.3, 5)
+        if d2.explosive(k):
+            continue
+        db, kc, ok, info = d2.minimize_klr_b(k, b, 'grid', return_info=True)
+        assert ok and np.isfinite(db) and db < d2._PLACEHOLDER and info['success'], info
+        done += 1
+
+
+def test_placeholder_is_never_returned_as_a_value(monkeypatch):
+    monkeypatch.setattr(d2, 'klr', lambda *a, **k: np.inf)
+    db, _, ok = d2.minimize_klr_b(np.array([0.5, 0.2]), 2, 'grid')
+    assert np.isnan(db) and not ok

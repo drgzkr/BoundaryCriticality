@@ -6,15 +6,17 @@ measuring proximity to criticality based on univariate time series", PNAS 123(44
 This file is an adaptation of that code and is under the same licence.
 
 Each function names the MATLAB function it ports. Behaviour is kept the same where possible; the
-places where it cannot be identical are marked PORT NOTE. Equivalence with the MATLAB output has not
-been checked yet (Dora will do this); the tests in tests/test_d2.py only check internal consistency
-and behaviour on simulated AR processes.
+places where it cannot be identical are marked PORT NOTE. For b = 2 the port reproduces the d2 values
+and error bars that MATLAB stored in the toolkit's demo live script (mouse V1, full session and
+WAKE/NREM/REM) to the printed precision; tests/test_matlab_reference.py reruns that comparison when the
+toolkit's demo data are available. Not ported: the quality-control plot and the parallel option.
 
 Conventions, as in the original:
     kern     AR history kernel, kern[t-1] multiplies x[n-t]  (t = 1..order)
     b        which critical manifold: 2 gives d2, 4 gives d4, ... (b <= 2*order)
     deltaT   time between samples, in seconds; d_b is returned in bits per second
 """
+import warnings
 from dataclasses import dataclass
 from math import comb
 
@@ -28,8 +30,9 @@ LOG2E = np.log2(np.e)
 # Fitting (yw_ar.m, mle_ar.m)
 # --------------------------------------------------------------------------------------------------
 def _as_segments(x):
-    """A single series or a list of segments, as a list of 1-D float arrays."""
-    if isinstance(x, (list, tuple)):
+    """A single series or a list of segments, as a list of 1-D float arrays. A flat list of numbers is
+    one series, as a numeric vector is in MATLAB; segments are a list of sequences (a cell array there)."""
+    if isinstance(x, (list, tuple)) and len(x) and all(np.ndim(s) > 0 for s in x):
         return [np.asarray(s, float).ravel() for s in x]
     return [np.asarray(x, float).ravel()]
 
@@ -100,8 +103,10 @@ def _ar_roots(kern):
 
 
 def explosive(kern, err=1e-2):
-    """True if any root of the AR polynomial lies inside the unit circle, with tolerance err."""
-    return np.min(np.abs(_ar_roots(kern))) < 1 - err
+    """True if any root of the AR polynomial lies inside the unit circle, with tolerance err. A kernel
+    of zeros has no roots and is not explosive (MATLAB: min([]) < x is empty, which counts as false)."""
+    r = _ar_roots(kern)
+    return bool(r.size) and np.min(np.abs(r)) < 1 - err
 
 
 def kern_w(kern, w):
@@ -194,34 +199,62 @@ def calc_dbv1(kern, b):
 # --------------------------------------------------------------------------------------------------
 # Minimisation (minimize_klr_b)
 # --------------------------------------------------------------------------------------------------
-def minimize_klr_b(kern, b, method='quad'):
-    """Minimum KL rate (nats per step) from `kern` to M_b. Returns (db, kernc, ok).
-    PORT NOTE: MATLAB uses fmincon (SQP, ConstraintTolerance 0.01). This uses scipy SLSQP with the
-    same constraint, min |root| >= 1. The optima should agree; iteration paths will not."""
+CONSTRAINT_TOL = 0.0       # constraint on the free roots: |root| >= 1 - CONSTRAINT_TOL
+_PLACEHOLDER = 1e6         # objective value used where the KL integral is not finite
+
+
+def _free_roots(kernc, b):
+    """Roots of the AR polynomial of a kernel on M_b, without the b/2-fold root at z = 1 that every
+    point on M_b has by construction. Numerically that repeated root drifts off the unit circle
+    (by about 1e-8 for b = 4 and 1e-6 for b = 6), so it is divided out exactly before testing."""
+    P = np.r_[np.asarray(kernc, float)[::-1], -1.0]
+    q, _ = np.polydiv(P, np.poly(np.ones(b // 2)))
+    q = np.trim_zeros(np.atleast_1d(q), 'f')
+    return np.roots(q) if q.size > 1 else np.array([])
+
+
+def minimize_klr_b(kern, b, method='quad', return_info=False):
+    """Minimum KL rate (nats per step) from `kern` to M_b. Returns (db, kernc, ok), plus a dict with the
+    optimiser's own success flag and message if return_info.
+
+    PORT NOTE: MATLAB uses fmincon (SQP) with the constraint min |root| >= 1 and ConstraintTolerance
+    0.01. This uses scipy SLSQP. The forced root at z = 1 is divided out and only the other roots are
+    constrained, to |root| >= 1. With the forced root included, the constraint could never be met for
+    b >= 4, because that repeated root drifts numerically inside the unit circle (an independent
+    review on 9 December 2026 found SLSQP failing on every kernel tested at b = 6); fmincon's 0.01
+    tolerance hides this in MATLAB. The constraint is not relaxed by 0.01 here: fmincon's tolerance
+    only decides when a point is accepted, and relaxing the constraint itself moves the optimum when it
+    binds (by up to 11% at b = 2 in a check on random kernels). For b = 2 the result equals the
+    previous port and MATLAB's stored demo output. A result equal to the placeholder used for
+    non-finite integrals counts as a failure."""
     kern = np.asarray(kern, float).ravel()
     n, m = len(kern), b // 2
+    info = dict(success=True, message='')
+    out = lambda db, kc, ok: (db, kc, ok, info) if return_info else (db, kc, ok)
     if n < m:
-        return np.nan, None, False
+        return out(np.nan, None, False)
     if n == m:
         kernc = beta_lift([], b)
-        return klr(kern, kernc, method), kernc, True
+        return out(klr(kern, kernc, method), kernc, True)
 
     def objective(r):
         v = klr(kern, beta_lift(r, b), method)
-        return v if np.isfinite(v) else 1e6
+        return v if np.isfinite(v) else _PLACEHOLDER
 
     def constraint(r):
-        return np.min(np.abs(_ar_roots(beta_lift(r, b)))) - 1
+        fr = _free_roots(beta_lift(r, b), b)
+        return (np.min(np.abs(fr)) if fr.size else np.inf) - (1 - CONSTRAINT_TOL)
 
     _, cme = calc_dbv1(kern, b)
     x0 = beta_project(cme, b)
     res = optimize.minimize(objective, x0, method='SLSQP',
                             constraints=[{'type': 'ineq', 'fun': constraint}],
                             options={'maxiter': 1000, 'ftol': 1e-12})
+    info.update(success=bool(res.success), message=str(res.message))
     kernc = beta_lift(res.x, b)
-    if explosive(kernc):
-        return np.nan, kernc, False
-    return float(res.fun), kernc, True
+    if not np.isfinite(res.fun) or res.fun >= _PLACEHOLDER or explosive(kernc):
+        return out(np.nan, kernc, False)
+    return out(float(res.fun), kernc, True)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -236,6 +269,7 @@ class D2Result:
     H: object            # Hessian of the log-likelihood (MaxLikelihood only)
     kernc: object        # closest kernel on M_b
     ok: bool             # False where calc_db.m sets exit_status = 1
+    opt_success: bool = True   # the optimiser's own convergence flag (MATLAB does not check it)
 
 
 def calc_db(x, order, deltaT, b=2, fit_method='YuleWalker', with_err_bars=False, integration='quad'):
@@ -260,13 +294,15 @@ def calc_db(x, order, deltaT, b=2, fit_method='YuleWalker', with_err_bars=False,
     if explosive(kern):
         return D2Result(np.nan, np.nan, kern, sigma, H, None, False)
 
-    db, kernc, ok = minimize_klr_b(kern, b, integration)
+    db, kernc, ok, info = minimize_klr_b(kern, b, integration, return_info=True)
     db = LOG2E / deltaT * db
 
     sddb = np.nan
     if with_err_bars:
         if fit_method != 'MaxLikelihood':
-            raise ValueError('error bars need fit_method="MaxLikelihood", as in the original')
+            # as in calc_db.m: d_b is returned, without error bars, and the call is flagged
+            warnings.warn('error bars need fit_method="MaxLikelihood"; returning d_b without them')
+            return D2Result(float(db), np.nan, kern, float(sigma), H, kernc, False, info['success'])
         step = 1e-3
         while any(explosive(kern + step * np.eye(order)[j]) for j in range(order)):
             step /= 10
@@ -277,7 +313,7 @@ def calc_db(x, order, deltaT, b=2, fit_method='YuleWalker', with_err_bars=False,
             grad[j] = (LOG2E / deltaT * nd - db) / step
         sddb = float(np.sqrt(-grad @ np.linalg.inv(H) @ grad))
 
-    return D2Result(float(db), sddb, kern, float(sigma), H, kernc, bool(ok))
+    return D2Result(float(db), sddb, kern, float(sigma), H, kernc, bool(ok), info['success'])
 
 
 def simulate_ar(kern, T, sigma=1.0, rng=None, burn=500):

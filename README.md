@@ -28,7 +28,9 @@ Write a function in `bcrit/data.py` that returns `from_niftis(...)` (one 4-D ima
 
 ## Status
 
-9 December 2026: first StudyForrest group run (commit `6ec88c0`), then fixes from its report: no double lag, two-sided tests, matched settings across threads. The fixed notebook runs end to end on synthetic data and has not yet been run on StudyForrest. **Equivalence with the MATLAB code has not been checked.**
+9 December 2026: two StudyForrest group runs (kept under `notebooks/runs/`), fixes from their reports (no double lag, two-sided tests, matched settings across threads), and a window-size sweep not yet run on real data.
+
+**Equivalence with MATLAB.** For d2 (b = 2), the port reproduces the values and error bars MATLAB stored in the toolkit's demo live script (mouse V1 spike counts: full session, WAKE, NREM, REM) to the printed precision. `tests/test_matlab_reference.py` reruns that comparison when `BCRIT_YMV15` points to the toolkit's `demo/ephys_data/YMV15.mat`. An independent review (9 December 2026) found the optimiser unreliable for d4 and d6, because the repeated root that every point on those manifolds has at z = 1 drifts numerically inside the unit circle; this is fixed by dividing that root out before applying the constraint. d4 and d6 are not used in the analysis and have not been compared with MATLAB output.
 
 ## Licence
 
