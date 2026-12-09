@@ -15,6 +15,7 @@ Project notes (question, plan, decisions, log): Obsidian vault, `Projects/Bounda
 | `bcrit/d2.py` | Port of `src/` from [prox_crit_toolkit](https://github.com/sam-sooter/prox_crit_toolkit): AR fits (Yule-Walker, maximum likelihood), the critical manifold, and `calc_db` |
 | `bcrit/data.py` | Every dataset as one `BoundaryData` (ROI x time, runs, event boundaries); StudyForrest loader, Sherlock stub, `from_arrays` and `from_niftis` for any other data |
 | `bcrit/analysis.py` | Boundary lags, GSBS boundaries, near and far windows, the d2 contrast, shift and phase-randomised nulls, FDR, evoked-response control, feasibility checks |
+| `bcrit/surface.py` | Parcel values on the inflated fsaverage5 surface through Schaefer's surface annotations (exact, unlike projecting the volumetric atlas) |
 | `notebooks/boundary_criticality.ipynb` | The analysis on Colab: feasibility, thread A (event boundaries), thread B (neural state boundaries), comparison |
 | `notebooks/build_notebook.py` | Writes the notebook from Python source (`python notebooks/build_notebook.py notebooks/boundary_criticality.ipynb`); edit either, but keep them in step |
 | `tests/` | `pytest`: internal checks of the port, and the analysis on synthetic data with and without a planted effect |

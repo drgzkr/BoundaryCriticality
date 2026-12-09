@@ -306,19 +306,13 @@ plt.tight_layout(); plt.show()
 md(r'''
 ### On the brain
 
-The delta of each thread on the Schaefer parcels.
+The delta of each thread on the inflated fsaverage5 surface, lateral and medial views of both hemispheres. Parcel values are painted through Schaefer's own surface annotations (`bcrit/surface.py`), which put every vertex in the right parcel; projecting the volumetric atlas onto the surface would mislabel about 28% of vertices. Red: closer to criticality near boundaries. The colour scale is symmetric and set at the 99th percentile of |delta|, so a single extreme parcel does not wash out the map; the title says how many parcels lie beyond it. Subcortical parcels have no surface and are not shown.
 ''')
 code(r'''
-from nilearn import datasets, image, plotting
-atl = datasets.fetch_atlas_schaefer_2018(n_rois=N_ROIS, yeo_networks=7, resolution_mm=2)
-atl_img = image.load_img(atl['maps'])
-a = np.asarray(atl_img.get_fdata()).astype(int)
+from bcrit import surface
 for name, res in (('event boundaries', res_A), ('neural state boundaries', res_B)):
-    vol = np.zeros(a.shape)
-    for r in np.where(v)[0]:
-        vol[a == r + 1] = res['delta'][r]
-    plotting.plot_stat_map(image.new_img_like(atl_img, vol), display_mode='z', cut_coords=7,
-                           title=f'delta, {name}', colorbar=True)
+    vals = np.where(v, res['delta'], np.nan)
+    surface.plot_parcels(vals, title=f'delta, {name}', n_rois=N_ROIS, label='d2 far - near (bits/s)')
 plt.show()
 ''')
 
