@@ -57,7 +57,7 @@ for name in [m for m in sys.modules if m == 'bcrit' or m.startswith('bcrit.')]:
 
 import numpy as np
 import matplotlib.pyplot as plt
-from bcrit import data as D, analysis as A, d2
+from bcrit import data as D, analysis as A, d2, peri as P
 commit = subprocess.run(['git', '-C', REPO, 'log', '-1', '--format=%h %s'], capture_output=True, text=True).stdout.strip()
 print('code from', REPO, '| commit', commit or 'unknown')
 ''')
@@ -91,6 +91,12 @@ FAR_GAP     = None           # minimum TRs between a far window and the nearest 
 SWEEP_HALVES = (2, 3, 4)     # half-widths for the window-size sweep (windows of 4, 6, 8 TRs)
 SWEEP_ORDER  = 1             # one AR order for every half-width in the sweep, so they are comparable
 N_SWEEP_NULL = 50            # permutations per null in the sweep (group-level test only)
+
+PROFILE_OFFSETS = np.arange(-10, 11)   # TRs from the boundary for the peri-boundary profiles
+PROFILE_HALF    = 2          # window half-width for the profiles (windows of 4 TRs); order 1 throughout
+STAY_WITHIN     = True       # profile windows may not reach the neighbouring boundary
+N_PROFILE_NULL  = 500        # shifted-boundary permutations for profiles, variance and co-fluctuation
+PROFILE_DATA    = 'raw'      # 'raw', or 'no_pc1': with the global anticorrelated component regressed out
 N_NULL      = 100            # permutations per null; about 20-40 s each for 400 ROIs
 INTEGRATION = 'grid'         # 'grid' (fast) or 'quad' (as in the MATLAB code, about 8x slower)
 SEED        = 0
@@ -411,6 +417,161 @@ np.save(os.path.join(OUT_DIR, f'{data.name}_{data.level}_order_sensitivity.npy')
 ''')
 
 md(r'''
+## Demeaning and the global anticorrelated dynamics
+
+The sweep can give opposite signs with and without per-window demeaning. One explanation: naturalistic BOLD is dominated by flips between two anticorrelated global states, with each region stepping up or down at a flip depending on its direction. Without demeaning, far windows sit at different stable levels, and those level differences count as slow fluctuation, so far looks more persistent. With demeaning, the levels are gone and the step inside a near window looks persistent. Because the steps go both ways, the average boundary-locked response cancels them, so the evoked-response control cannot catch this.
+
+The test: regress out the first principal component across regions (which tracks the flips; `P.remove_global`) and rerun the sweep. If the two versions converge, the flips explain the divergence.
+''')
+code(r'''
+g = P.global_component(data, 'pc1')
+var_pc1 = []
+for s, e in data.run_edges:
+    X = data.roi_ts[data.valid, s:e]
+    S = np.linalg.svd(X - X.mean(1, keepdims=True), compute_uv=False)
+    var_pc1.append(S[0] ** 2 / np.sum(S ** 2))
+print(f'PC1 explains {np.mean(var_pc1):.0%} of the variance across regions (mean over runs)')
+
+fig, ax = plt.subplots(figsize=(14, 2.5))
+s, e = data.run_edges[0]
+ax.plot(np.arange(s, e), g[s:e], c='k', lw=0.8)
+for b in state_bounds[(state_bounds >= s) & (state_bounds < e)]:
+    ax.axvline(b, c='C1', lw=0.6, alpha=0.6)
+for b in ev_bounds[(ev_bounds >= s) & (ev_bounds < e)]:
+    ax.axvline(b, c='C0', lw=0.6, alpha=0.6, ls='--')
+ax.set(xlabel='TR', ylabel='PC1 (z)', title='run 1: global component, state boundaries (orange), event boundaries (blue, dashed)')
+plt.show()
+
+ts_nopc1 = P.remove_global(data, 'pc1')
+sweep_nopc1 = pd.DataFrame(A.window_sweep(data, THREADS, SWEEP_HALVES, SWEEP_ORDER, n_null=N_SWEEP_NULL,
+                                          far_gap=FAR_GAP, min_windows=MIN_WINDOWS, rng=SEED,
+                                          integration=INTEGRATION, progress=False, ts=ts_nopc1))
+print('with PC1 regressed out:')
+print(sweep_nopc1.round(4).to_string(index=False))
+sweep_nopc1.to_csv(os.path.join(OUT_DIR, f'{data.name}_{data.level}_window_sweep_order{SWEEP_ORDER}_noPC1.csv'), index=False)
+
+fig, axs = plt.subplots(1, 2, figsize=(11, 3.5), sharey=True)
+for ax, (lab, sw) in zip(axs, (('raw', sweep), ('PC1 regressed out', sweep_nopc1))):
+    for name in THREADS:
+        for dm, ls in ((False, '-'), (True, '--')):
+            r = sw[(sw.thread == name) & (sw.demean == dm)]
+            ax.plot(r.window_s, r.median_delta, 'o' + ls, c='C0' if name == 'A_events' else 'C1',
+                    label=f'{name}, demeaned' if dm else name)
+    ax.axhline(0, c='k', lw=0.5); ax.set(xlabel='window length (s)', title=lab)
+axs[0].set_ylabel(f'median delta, AR order {SWEEP_ORDER} (bits/s)'); axs[0].legend(fontsize=7)
+plt.tight_layout(); plt.show()
+''')
+
+md(r'''
+## Peri-boundary profiles
+
+Persistence as a function of time from the boundary, instead of one near-versus-far number. Windows of `2 * PROFILE_HALF` TRs are centred at every offset in `PROFILE_OFFSETS` from each boundary, one AR(1) model is fitted per offset and region across all boundaries, and the profile is the median across regions of the lag-1 coefficient φ (higher = more persistent = lower d2, closer to criticality). With `STAY_WITHIN`, a window after a boundary may not reach the next boundary, and one before may not reach back to the previous one, so long offsets come from long events or states (the count per offset is shown).
+
+Critical slowing down predicts φ rising before the boundary and dropping after it. The grey band is the 2.5 to 97.5 percentile of the same profile with boundaries shifted at random (`N_PROFILE_NULL`). The pre-minus-post statistic is the mean profile before the boundary minus after it (offset 0 excluded), with a two-sided p against the same statistic under the null. Both demeaning options are shown.
+''')
+code(r'''
+prof_ts = ts_nopc1 if PROFILE_DATA == 'no_pc1' else None
+PROF = {}
+for name, b in THREADS.items():
+    for dm in (False, True):
+        kw = dict(ts=prof_ts, demean=dm, stay_within=STAY_WITHIN)
+        obs = P.profile(data, b, PROFILE_OFFSETS, PROFILE_HALF, **kw)
+        null = P.profile_null(data, b, PROFILE_OFFSETS, PROFILE_HALF, N_PROFILE_NULL, rng=SEED, **kw)
+        PROF[name, dm] = (obs, null)
+np.save(os.path.join(OUT_DIR, f'{data.name}_{data.level}_profiles_{PROFILE_DATA}.npy'),
+        {f'{k[0]}_demean{k[1]}': v for k, v in PROF.items()}, allow_pickle=True)
+
+
+def plot_profiles(measure, ylabel, title):
+    fig, axs = plt.subplots(2, 2, figsize=(13, 6.5), sharex=True)
+    for col, dm in enumerate((False, True)):
+        for row, name in enumerate(THREADS):
+            ax = axs[row, col]
+            obs, null = PROF[name, dm]
+            m = np.nanmedian(obs[measure], 1)
+            lo, hi = np.nanpercentile(null[measure], [2.5, 97.5], axis=0)
+            ax.fill_between(PROFILE_OFFSETS * data.tr, lo, hi, color='0.85', label='shifted boundaries, 95%')
+            ax.plot(PROFILE_OFFSETS * data.tr, m, 'o-', c='C0' if name == 'A_events' else 'C1', ms=3, label='observed')
+            ax.axvline(0, c='k', lw=0.5)
+            stat, p = P.pre_post(m, PROFILE_OFFSETS, null[measure])
+            ax.set_title(f'{name}, demeaned: {dm}   pre - post = {stat:+.3g}, p = {p:.3f}', fontsize=9)
+            if col == 0:
+                ax.set_ylabel(ylabel)
+            if row == 1:
+                ax.set_xlabel('time from boundary (s)')
+            ax2 = ax.twinx(); ax2.bar(PROFILE_OFFSETS * data.tr, obs['n'], width=1.2, color='C2', alpha=0.15)
+            ax2.set_yticks([])
+    axs[0, 0].legend(fontsize=7, loc='lower left')
+    fig.suptitle(title); plt.tight_layout(); plt.show()
+
+
+plot_profiles('phi1', 'lag-1 coefficient φ (median across regions)',
+              f'Persistence around boundaries ({PROFILE_DATA}; green bars: windows per offset)')
+''')
+
+md(r'''
+## Variance around boundaries
+
+Rising variance is the other classic early-warning sign of a critical transition. The z-scored signal at each offset is split into the variance within windows (each window around its own mean: fluctuation) and the variance of the window means across boundaries (how differently boundaries move the level), plus the mean level itself (the boundary-locked response, which averages out when steps go both ways). Same windows, nulls and pre-minus-post test as the profiles.
+''')
+code(r'''
+plot_profiles('var_within', 'variance within windows (median across regions)', f'Fluctuation around boundaries ({PROFILE_DATA})')
+plot_profiles('var_between', 'variance of window means across boundaries', f'Spread of levels around boundaries ({PROFILE_DATA})')
+plot_profiles('level', 'mean level (z)', f'Boundary-locked response ({PROFILE_DATA})')
+''')
+
+md(r'''
+## Dynamic functional connectivity
+
+Two views, both at the level of the seven Yeo networks (network means of the regions).
+
+1. **Co-fluctuation around boundaries.** The edge time series z_A(t) z_B(t) gives connectivity at every TR without choosing a sliding window (Esfahlani et al., 2020). Averaged at each offset from the boundaries, it shows how coupling between networks changes through a boundary; the global co-fluctuation amplitude (root sum of squares over all region pairs) shows moments of brain-wide co-activation. Each value is shown as a z-score against shifted boundaries. Default with dorsal attention is the classic anticorrelated pair.
+2. **Connectivity near versus far.** Network FC (Pearson r) in the pooled near windows minus the pooled far windows of the main contrast (`HALF`, each window demeaned), tested per network pair against shifted boundaries.
+''')
+code(r'''
+E, rss, net_names = P.cofluctuation(data, prof_ts)
+iu = np.triu_indices(len(net_names), 1)
+pair_names = [f'{net_names[i]}-{net_names[j]}' for i, j in zip(*iu)]
+fig, axs = plt.subplots(2, 3, figsize=(16, 8), gridspec_kw=dict(width_ratios=[1, 1.4, 1.4]))
+for row, (name, b) in enumerate(THREADS.items()):
+    obs_rss = P.event_locked(rss, b, data, PROFILE_OFFSETS)
+    null_rss = P.event_locked_null(rss, b, data, PROFILE_OFFSETS, N_PROFILE_NULL, rng=SEED)
+    lo, hi = np.percentile(null_rss, [2.5, 97.5], axis=0)
+    ax = axs[row, 0]
+    ax.fill_between(PROFILE_OFFSETS * data.tr, lo, hi, color='0.85'); ax.plot(PROFILE_OFFSETS * data.tr, obs_rss, 'o-', ms=3)
+    ax.axvline(0, c='k', lw=0.5); ax.set(title=f'{name}: global co-fluctuation (RSS)', xlabel='time from boundary (s)')
+
+    pairs = E[iu[0], iu[1]]
+    obs_p = P.event_locked(pairs, b, data, PROFILE_OFFSETS)
+    null_p = P.event_locked_null(pairs, b, data, PROFILE_OFFSETS, N_PROFILE_NULL, rng=SEED)
+    z = (obs_p - null_p.mean(0)) / null_p.std(0)
+    ax = axs[row, 1]
+    im = ax.imshow(z, aspect='auto', cmap='RdBu_r', vmin=-4, vmax=4,
+                   extent=[PROFILE_OFFSETS[0] * data.tr - 1, PROFILE_OFFSETS[-1] * data.tr + 1, len(pair_names) - 0.5, -0.5])
+    ax.set_yticks(range(len(pair_names))); ax.set_yticklabels(pair_names, fontsize=6)
+    ax.axvline(0, c='k', lw=0.5); ax.set(title=f'{name}: network-pair co-fluctuation (z vs shifted)', xlabel='time from boundary (s)')
+    plt.colorbar(im, ax=ax, fraction=0.03)
+
+    diff, fn, ff, _ = P.fc_near_far(data, b, HALF, ts=prof_ts, far_gap=FAR_GAP, rng=SEED)
+    null_fc = P.fc_near_far_null(data, b, HALF, N_PROFILE_NULL, rng=SEED, ts=prof_ts, far_gap=FAR_GAP)
+    pv = np.minimum(1, 2 * np.minimum((1 + (null_fc >= diff).sum(0)) / (1 + len(null_fc)),
+                                      (1 + (null_fc <= diff).sum(0)) / (1 + len(null_fc))))
+    q = np.full_like(pv, np.nan); q[iu] = A.fdr_bh(pv[iu]); q.T[iu] = q[iu]
+    ax = axs[row, 2]
+    lim = np.nanmax(np.abs(diff[iu]))
+    im = ax.imshow(np.where(np.eye(len(net_names), dtype=bool), np.nan, diff), cmap='RdBu_r', vmin=-lim, vmax=lim)
+    for i, j in zip(*np.where(q < .05)):
+        ax.text(j, i, '*', ha='center', va='center', fontsize=12)
+    ax.set_xticks(range(len(net_names))); ax.set_xticklabels(net_names, rotation=60, fontsize=7)
+    ax.set_yticks(range(len(net_names))); ax.set_yticklabels(net_names, fontsize=7)
+    ax.set_title(f'{name}: FC near - far (* q < .05)'); plt.colorbar(im, ax=ax, fraction=0.04)
+    i_d, i_a = net_names.index('Default'), net_names.index('DorsAttn')
+    print(f'{name}: Default-DorsAttn FC near {fn[i_d, i_a]:+.3f}, far {ff[i_d, i_a]:+.3f}, '
+          f'difference p = {pv[i_d, i_a]:.3f}')
+plt.tight_layout(); plt.show()
+''')
+
+md(r'''
 ### On the brain
 
 The delta of each thread on the inflated fsaverage5 surface, lateral and medial views of both hemispheres. Parcel values are painted through Schaefer's own surface annotations (`bcrit/surface.py`), which put every vertex in the right parcel; projecting the volumetric atlas onto the surface would mislabel about 28% of vertices. Red: closer to criticality near boundaries. The colour scale is symmetric and set at the 99th percentile of |delta|, so a single extreme parcel does not wash out the map; the title says how many parcels lie beyond it. Subcortical parcels have no surface and are not shown.
@@ -429,7 +590,7 @@ md(r'''
 - **Local and global states** within thread B: boundaries from GSBS per region (local) next to the whole-brain fit above (global). Existing single-subject GSBS results on Drive are listed in the project plan.
 - **Sherlock**: finish `load_sherlock` in `bcrit/data.py` once the group-average file is located.
 - **Single subjects**: set `LEVEL = 'sub-01'` etc. and loop; summarise across subjects with a sign-flip test on the per-subject median delta.
-- **Equivalence with the MATLAB code**: not checked yet (Dora).
+- **Single subjects and Sherlock** for the profile, variance and connectivity analyses as well.
 ''')
 
 nb = dict(cells=cells, metadata=dict(kernelspec=dict(name='python3', display_name='Python 3', language='python'),

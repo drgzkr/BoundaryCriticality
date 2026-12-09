@@ -238,7 +238,7 @@ def phase_randomise(data, rng, ts=None):
     return out
 
 
-def null_deltas(data, bounds, kind, n, half, order, rois=None, rng=0, progress=True, **kw):
+def null_deltas(data, bounds, kind, n, half, order, rois=None, rng=0, progress=True, ts=None, **kw):
     """(n, n_rois) deltas under the null. kind 'shift': boundaries moved, data real.
     kind 'phase': data phase-randomised, boundaries real. Per-ROI boundaries are shifted per ROI."""
     rng = np.random.default_rng(rng)
@@ -255,9 +255,9 @@ def null_deltas(data, bounds, kind, n, half, order, rois=None, rng=0, progress=T
         seed = int(rng.integers(2 ** 31))
         if kind == 'shift':
             nb = [shift_bounds(b, data, seed) for b in per_roi] if per_roi else shift_bounds(bounds, data, seed)
-            res = contrast(data, nb, half, order, rois, rng=seed, **kw)
+            res = contrast(data, nb, half, order, rois, rng=seed, ts=ts, **kw)
         elif kind == 'phase':
-            res = contrast(data, bounds, half, order, rois, ts=phase_randomise(data, seed), rng=seed, **kw)
+            res = contrast(data, bounds, half, order, rois, ts=phase_randomise(data, seed, ts=ts), rng=seed, **kw)
         else:
             raise ValueError("kind must be 'shift' or 'phase'")
         out.append(res['delta'])
@@ -265,7 +265,7 @@ def null_deltas(data, bounds, kind, n, half, order, rois=None, rng=0, progress=T
 
 
 def window_sweep(data, threads, halves, order, n_null=50, demean_options=(False, True), far_gap=None,
-                 min_windows=20, rng=0, integration='grid', progress=True):
+                 min_windows=20, rng=0, integration='grid', progress=True, ts=None):
     """Observed contrast and group-level nulls for each half-width, demeaning option and thread, at one
     AR order. Returns a list of dicts, one row per setting."""
     rows = []
@@ -281,13 +281,13 @@ def window_sweep(data, threads, halves, order, n_null=50, demean_options=(False,
                     rows.append(row)
                     continue
                 kw = dict(far_gap=far_gap, integration=integration, demean=demean)
-                obs = contrast(data, b, half, order, rng=rng, **kw)
+                obs = contrast(data, b, half, order, rng=rng, ts=ts, **kw)
                 row.update(median_delta=float(np.nanmedian(obs['delta'][valid])),
                            share_positive=float(np.mean(obs['delta'][valid] > 0)),
                            phi1_near=float(np.nanmedian(obs['phi1_near'][valid])),
                            phi1_far=float(np.nanmedian(obs['phi1_far'][valid])))
                 for kind in ('shift', 'phase'):
-                    null = null_deltas(data, b, kind, n_null, half, order, rng=rng, progress=progress, **kw)
+                    null = null_deltas(data, b, kind, n_null, half, order, rng=rng, progress=progress, ts=ts, **kw)
                     _, row[f'p_{kind}'], _ = group_test(obs['delta'], null, valid)
                 rows.append(row)
     return rows
