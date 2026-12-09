@@ -47,11 +47,19 @@ if IN_COLAB:
                     'git+https://github.com/drgzkr/statesegmentation'], check=True)
 else:
     REPO = os.path.abspath('..')
-sys.path.insert(0, REPO)
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+# Drop bcrit modules imported earlier in this session, so a pull takes effect without a restart.
+# Objects made with the old code (data, results) still need the cells below to be run again.
+for name in [m for m in sys.modules if m == 'bcrit' or m.startswith('bcrit.')]:
+    del sys.modules[name]
 
 import numpy as np
 import matplotlib.pyplot as plt
 from bcrit import data as D, analysis as A, d2
+commit = subprocess.run(['git', '-C', REPO, 'log', '-1', '--format=%h %s'], capture_output=True, text=True).stdout.strip()
+print('code from', REPO, '| commit', commit or 'unknown')
 ''')
 
 md(r'''
