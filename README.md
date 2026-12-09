@@ -22,7 +22,7 @@ Project notes (question, plan, decisions, log): Obsidian vault, `Projects/Bounda
 
 ## The analysis in one paragraph
 
-For each region, windows of 2 x half TRs are cut around every boundary (near) and centred between boundaries (far), the same number of each. One AR model is fitted across all near windows and one across all far windows, and d2 is computed for each (bits per second, lower is closer to criticality). The statistic is delta = d2(far) - d2(near), so positive means closer to criticality near boundaries. It is tested against boundaries shifted at random within each run, and against phase-randomised nulls of the data (same power spectrum, random phases), and checked again after regressing out the boundary-locked average response.
+For each region, windows of 2 x half TRs are cut around every boundary (near) and centred between boundaries (far), the same number of each. One AR model is fitted across all near windows and one across all far windows, and d2 is computed for each (bits per second, lower is closer to criticality). The statistic is delta = d2(far) - d2(near), so positive means closer to criticality near boundaries. Both threads use the same window length (the widest that leaves enough far windows for both) and the same AR order. The delta is tested two-sided, per region with FDR and as a median across regions, against boundaries shifted at random within each run and against phase-randomised nulls of the data (same power spectrum, random phases). It is checked again after regressing out the boundary-locked average response, and across AR orders. Event boundaries get the haemodynamic lag only if the dataset's annotations do not already contain it (StudyForrest's do).
 
 ## Adding a dataset
 
@@ -30,7 +30,7 @@ Write a function in `bcrit/data.py` that returns `from_niftis(...)` (one 4-D ima
 
 ## Status
 
-Draft, 9 December 2026. The port passes its own tests; **equivalence with the MATLAB code has not been checked**. The notebook runs end to end on synthetic data; it has not yet been run on StudyForrest.
+9 December 2026: first StudyForrest group run (commit `6ec88c0`), then fixes from its report: no double lag, two-sided tests, matched settings across threads. The fixed notebook runs end to end on synthetic data and has not yet been run on StudyForrest. **Equivalence with the MATLAB code has not been checked.**
 
 ## Licence
 

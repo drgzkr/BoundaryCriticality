@@ -28,6 +28,25 @@ def lag_bounds(bounds, data, lag_s):
     return out[keep]
 
 
+DEFAULT_LAG_S = 4.5
+
+
+def event_bounds_in_brain_time(data, lag_s=None):
+    """Event boundaries moved into brain time. With lag_s None, the lag is DEFAULT_LAG_S minus what the
+    dataset says its annotations already contain (so 0 for StudyForrest). Returns (bounds, lag used)."""
+    if lag_s is None:
+        lag_s = max(0.0, DEFAULT_LAG_S - data.event_lag_included_s)
+    return lag_bounds(data.event_bounds, data, lag_s), lag_s
+
+
+def onset_offset(stored_tr, reference_tr):
+    """Median offset (TRs) from each reference onset to the nearest stored boundary: about 2 to 3 at a
+    TR of 2 s means the stored boundaries already include a 4.5 s lag."""
+    stored_tr = np.sort(np.asarray(stored_tr))
+    d = [stored_tr[np.argmin(np.abs(stored_tr - r))] - r for r in np.asarray(reference_tr)]
+    return float(np.median(d))
+
+
 def gsbs_bounds(data, rois=None, kmax_frac=0.5, fast=True, show_progress=False):
     """Neural state boundaries from GSBS on the ROI x time matrix, fitted separately per run (global
     states across the given ROIs). Returns TR indices on the concatenated timeline and the fitted
@@ -79,6 +98,32 @@ def windows(bounds, data, half, far_gap=None):
             if s >= lo + far_gap and e <= hi - far_gap:
                 far.append((s, e))
     return near, far
+
+
+def common_half(bounds_list, data, h_max, min_windows=20):
+    """Largest half-width (<= h_max) that leaves at least `min_windows` near and far windows for every
+    boundary set in `bounds_list`, so that all threads use the same window length. 0 if none does."""
+    for h in range(h_max, 0, -1):
+        if all(min(map(len, windows(b, data, h))) >= min_windows for b in bounds_list):
+            return h
+    return 0
+
+
+def interval_lengths(bounds, data, half, far_gap=None):
+    """Lengths (TRs) of all intervals between boundaries (run edges count as edges), and of the ones
+    long enough to hold a far window. Shows which events or states the far side is drawn from."""
+    far_gap = half if far_gap is None else far_gap
+    b = np.unique(np.asarray(bounds, int))
+    all_len, far_len = [], []
+    for start, stop in data.run_edges:
+        rb = b[(b >= start) & (b < stop)]
+        edges = np.r_[start, rb, stop]
+        for lo, hi in zip(edges[:-1], edges[1:]):
+            all_len.append(hi - lo)
+            c = (lo + hi) // 2
+            if c - half >= lo + far_gap and c + half <= hi - far_gap:
+                far_len.append(hi - lo)
+    return np.array(all_len), np.array(far_len)
 
 
 def largest_half(bounds, data, h_max, min_windows=20):
@@ -211,6 +256,28 @@ def p_greater(obs, null):
     """One-sided permutation p-value per ROI: how often the null is at least as large as observed."""
     valid = ~np.isnan(null)
     return (1 + np.sum((null >= obs) & valid, 0)) / (1 + valid.sum(0))
+
+
+def p_less(obs, null):
+    """One-sided permutation p-value per ROI: how often the null is at least as small as observed."""
+    valid = ~np.isnan(null)
+    return (1 + np.sum((null <= obs) & valid, 0)) / (1 + valid.sum(0))
+
+
+def p_two_sided(obs, null):
+    """Two-sided permutation p-value per ROI: twice the smaller tail, capped at 1. NaN where obs is NaN."""
+    p = np.minimum(1, 2 * np.minimum(p_greater(obs, null), p_less(obs, null)))
+    return np.where(np.isnan(obs), np.nan, p)
+
+
+def group_test(delta, null, valid=None):
+    """Median delta across ROIs against the medians of the null deltas: (observed median, two-sided p,
+    null medians)."""
+    valid = ~np.isnan(delta) if valid is None else valid
+    obs = np.nanmedian(delta[valid])
+    nm = np.nanmedian(null[:, valid], 1)
+    p = min(1.0, 2 * min((1 + np.sum(nm >= obs)) / (1 + len(nm)), (1 + np.sum(nm <= obs)) / (1 + len(nm))))
+    return float(obs), float(p), nm
 
 
 def fdr_bh(p):

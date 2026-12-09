@@ -9,9 +9,9 @@ md(r'''
 
 Are BOLD dynamics closer to criticality around boundaries than inside events? This notebook measures proximity to criticality, d2 (Sooter et al., 2026, PNAS; Python port in `bcrit/d2.py`), in windows around boundaries and in windows of the same length inside events, region by region, and compares the two against two nulls.
 
-Two threads run on the same data, windows and nulls:
+Two threads run on the same data with matched settings (one window length, one AR order, the same nulls and tests):
 
-- **Thread A, event boundaries**: annotated by observers, shifted by the haemodynamic lag.
+- **Thread A, event boundaries**: annotated by observers, in brain time (the haemodynamic lag is added unless the dataset's annotations already contain it).
 - **Thread B, neural state boundaries**: found by GSBS in the brain data itself, already in brain time.
 
 It runs on StudyForrest (group average or single subject) as set up. Other datasets plug in at **Load the data**: Sherlock is a stub in `bcrit/data.py`, and your own data needs only ROI x time arrays per run plus boundary onsets (see **Bring your own data**).
@@ -65,12 +65,16 @@ LEVEL     = 'group'          # 'group', or a subject such as 'sub-01'
 FLAVOUR   = 'hyper'          # single subjects only: 'hyper' or 'native'
 N_ROIS    = 400              # Schaefer parcellation
 
-HALF_A      = 5              # thread A window half-width in TRs: windows are 2 * HALF_A TRs long
-HALF_B      = None           # thread B: None picks the largest half-width (<= HALF_A) that leaves
-                             # MIN_WINDOWS far windows; neural states are often too short for HALF_A
+HALF        = None           # window half-width in TRs, the same for both threads (windows are 2 * HALF TRs).
+                             # None: the largest <= HALF_MAX that leaves MIN_WINDOWS near and far windows
+                             # in both threads (neural states are often too short for wide windows)
+HALF_MAX    = 5
 MIN_WINDOWS = 20             # fewer near or far windows than this and a thread is not run
-EVENT_LAG_S = 4.5            # thread A only: haemodynamic lag added to stimulus-time boundaries
-AR_ORDER    = None           # None: the median AIC-best order across ROIs (feasibility section)
+EVENT_LAG_S = None           # None: 4.5 s minus the lag the dataset's annotations already contain
+                             # (StudyForrest's contain it, so 0 there); or a number in seconds
+AR_ORDER    = None           # None: median AIC-best order, capped at 2 * HALF // 3 so that windows are at
+                             # least three times the order. The same order is used in both threads
+SENS_ORDERS = (1, 2, 3, 4)   # AR orders for the sensitivity check (observed deltas only)
 N_NULL      = 100            # permutations per null; about 20-40 s each for 400 ROIs
 INTEGRATION = 'grid'         # 'grid' (fast) or 'quad' (as in the MATLAB code, about 8x slower)
 SEED        = 0
@@ -82,7 +86,7 @@ os.makedirs(OUT_DIR, exist_ok=True)
 md(r'''
 ## Bring your own data
 
-Two ways in. Either one 4-D image per run (NIfTI, or `.npy` with a reference NIfTI on the same grid), which is parcellated here with the Schaefer atlas, or ROI x time arrays per run that you have already extracted. Boundary onsets are per run, in TRs or seconds from the run start, in **stimulus time** (the lag is added below). Set `DATASET = 'custom'` in Parameters and fill in the function; it is only called when `DATASET = 'custom'`.
+Two ways in. Either one 4-D image per run (NIfTI, or `.npy` with a reference NIfTI on the same grid), which is parcellated here with the Schaefer atlas, or ROI x time arrays per run that you have already extracted. Boundary onsets are per run, in TRs or seconds from the run start, in **stimulus time**; the lag is added below. If your onsets already include a lag, pass `meta={'event_lag_included_s': 4.5}` (or whatever it is) so it is not added twice. Set `DATASET = 'custom'` in Parameters and fill in the function; it is only called when `DATASET = 'custom'`.
 ''')
 code(r'''
 def custom_data():
@@ -125,45 +129,92 @@ for r in np.where(data.valid)[0][:5]:
     ax.plot(np.arange(s, e), data.roi_ts[r, s:e], lw=0.6)
 for b in data.event_bounds[(data.event_bounds >= s) & (data.event_bounds < e)]:
     ax.axvline(b, color='k', lw=0.5, alpha=0.4)
-ax.set(xlabel='TR', ylabel='z', title=f'{data.name}, run 1: five ROIs and event boundaries (stimulus time)')
+ax.set(xlabel='TR', ylabel='z', title=f'{data.name}, run 1: five ROIs and event boundaries as stored')
 plt.show()
 ''')
 
 md(r'''
-### Are the StudyForrest annotations already lag-shifted?
+### Do the stored event boundaries already include the lag?
 
-The event TRs come from `StudyForrest_annotations.npy`. The HippoDirector notebook built its boundaries from the per-run `.tsv` files and added 4.5 s itself, so the `.npy` may or may not include the lag. This cell compares the two; if the `.npy` boundaries sit 2 to 3 TRs after the `.tsv` onsets, set `EVENT_LAG_S = 0`.
+The StudyForrest boundaries come from `StudyForrest_annotations.npy`. The first run (9 December 2026) showed they sit 2 to 3 TRs after the onsets in the per-run `.tsv` files, which is what adding 4.5 s gives, so the loader records that they already contain the lag. This cell repeats the check on the data loaded now.
 ''')
 code(r'''
 if DATASET == 'studyforrest':
     import pandas as pd
-    run = data.meta['runs'][0]
-    try:
-        tsv = pd.read_csv(D.DRIVE / D.SF['event_tsv'].format(run=run), sep='\t')
-        print('tsv columns:', list(tsv.columns))
-        onset_col = 'onset' if 'onset' in tsv.columns else tsv.columns[0]
-        tsv_tr = np.floor(tsv[onset_col].astype(float).values / data.tr).astype(int)
-        npy_tr = data.event_bounds[data.event_bounds < data.run_edges[0][1]]
-        print('first tsv onsets (TR, no lag):', tsv_tr[:10])
-        print('first npy boundaries (TR):    ', npy_tr[:10])
-    except Exception as err:
-        print('could not compare:', err)
+    offsets = []
+    for k, run in enumerate(data.meta['runs']):
+        try:
+            tsv = pd.read_csv(D.DRIVE / D.SF['event_tsv'].format(run=run), sep='\t')
+        except Exception as err:
+            print(f'run {run}: could not read the .tsv ({err})'); continue
+        col = 'onset' if 'onset' in tsv.columns else tsv.columns[0]
+        ref = np.floor(tsv[col].astype(float).values / data.tr).astype(int)
+        s, e = data.run_edges[k]
+        stored = data.event_bounds[(data.event_bounds >= s) & (data.event_bounds < e)] - s
+        offsets.append(A.onset_offset(stored, ref))
+    print('median offset of stored boundaries from .tsv onsets, per run (TRs):', offsets)
+    print(f'the loader says the stored boundaries include {data.event_lag_included_s} s of lag')
+''')
+
+md(r'''
+## Boundaries
+
+Event boundaries in brain time, and neural state boundaries from GSBS fitted per run on the ROI x time matrix (global states across all ROIs). GSBS can take several minutes per run and is cached on Drive. Local states (GSBS per region, one boundary set per ROI) come later; `A.contrast` already accepts a list of boundary arrays, one per ROI.
+''')
+code(r'''
+ev_bounds, lag_used = A.event_bounds_in_brain_time(data, EVENT_LAG_S)
+print(f'{len(ev_bounds)} event boundaries; lag added here: {lag_used} s')
+
+cache = os.path.join(OUT_DIR, f'{data.name}_{data.level}_gsbs_bounds.npy')
+if os.path.exists(cache):
+    state_bounds = np.load(cache)
+else:
+    state_bounds, _ = A.gsbs_bounds(data, show_progress=True)
+    np.save(cache, state_bounds)
+print(f'{len(state_bounds)} neural state boundaries')
+THREADS = {'A_events': ev_bounds, 'B_states': state_bounds}
+''')
+
+md(r'''
+## Matched settings
+
+Both threads use one window length and one AR order. A far window needs at least `4 * HALF` TRs between two boundaries, so the half-width is the largest that leaves enough far windows in both threads. The table shows which events or states the far windows come from: if they come only from the longest ones, near and far differ in more than distance to a boundary.
+''')
+code(r'''
+if HALF is None:
+    HALF = A.common_half(list(THREADS.values()), data, HALF_MAX, MIN_WINDOWS)
+assert HALF > 0, 'no half-width leaves enough far windows in both threads'
+
+orders = A.select_order(data, max_order=8)
+order_vals = np.array(list(orders.values()))
+aic_order = int(np.median(order_vals))
+if AR_ORDER is None:
+    AR_ORDER = max(1, min(aic_order, 2 * HALF // 3))
+print(f'HALF = {HALF} (windows of {2 * HALF} TRs, {2 * HALF * data.tr:.0f} s)')
+print(f'AIC-best orders across ROIs (1, 2, ...): {np.bincount(order_vals)[1:]}; median {aic_order} '
+      f'-> AR_ORDER = {AR_ORDER}')
+
+for name, b in THREADS.items():
+    near, far = A.windows(b, data, HALF)
+    all_len, far_len = A.interval_lengths(b, data, HALF)
+    print(f'{name}: {len(near)} near, {len(far)} far windows; intervals between boundaries: median '
+          f'{np.median(all_len) * data.tr:.0f} s over all {len(all_len)}, '
+          f'{np.median(far_len) * data.tr:.0f} s over the {len(far_len)} that give far windows')
 ''')
 
 md(r'''
 ## Feasibility
 
-The measure was built on spike counts in 40 ms bins. Three checks before trusting it on BOLD:
+The measure was built on spike counts in 40 ms bins. Two checks before trusting it on BOLD:
 
 1. **Simulation.** Neural AR(1) processes with time constants from 0.5 to 20 s (longer is closer to criticality), convolved with the HRF and sampled at this TR. Does d2 still order them? A Spearman rho near 1 says yes.
-2. **AR order.** The AIC-best order per ROI on the whole series.
-3. **Split-half reliability.** Near-boundary d2 from two random halves of the boundaries, correlated across ROIs.
+2. **Split-half reliability.** Near-boundary d2 from two random halves of the boundaries, correlated across ROIs, for each thread.
 ''')
 code(r'''
-sim_whole = A.feasibility_sim(tr=data.tr)
-sim_win = A.feasibility_sim(tr=data.tr, window_s=2 * HALF_A * data.tr, n_windows=60)
+sim_whole = A.feasibility_sim(tr=data.tr, order=AR_ORDER)
+sim_win = A.feasibility_sim(tr=data.tr, order=AR_ORDER, window_s=2 * HALF * data.tr, n_windows=60)
 print(f"whole series: rho sampled {sim_whole['rho_sampled']:.2f}, after HRF {sim_whole['rho_bold']:.2f}")
-print(f"60 pooled windows of {2 * HALF_A} TRs: rho sampled {sim_win['rho_sampled']:.2f}, after HRF {sim_win['rho_bold']:.2f}")
+print(f"60 pooled windows of {2 * HALF} TRs: rho sampled {sim_win['rho_sampled']:.2f}, after HRF {sim_win['rho_bold']:.2f}")
 
 fig, ax = plt.subplots(figsize=(5, 3.5))
 for res, ls, lab in ((sim_whole, '-', 'whole series'), (sim_win, '--', 'pooled windows')):
@@ -171,46 +222,38 @@ for res, ls, lab in ((sim_whole, '-', 'whole series'), (sim_win, '--', 'pooled w
     ax.plot(res['taus'], res['d2_bold'], 's' + ls, c='C1', label=f'BOLD, {lab}')
 ax.set(xscale='log', xlabel='neural time constant (s)', ylabel='d2 (bits/s)')
 ax.legend(fontsize=7); plt.show()
-''')
-code(r'''
-orders = A.select_order(data, max_order=8)
-order_vals = np.array(list(orders.values()))
-if AR_ORDER is None:
-    AR_ORDER = int(np.median(order_vals))
-print('AIC-best orders across ROIs (1, 2, ...):', np.bincount(order_vals)[1:], '-> AR_ORDER =', AR_ORDER)
-# The order is capped per thread so that each window is at least 3 times longer than the model order
-# (see run_thread); both threads report the order they used.
-''')
-code(r'''
-ev_bounds = A.lag_bounds(data.event_bounds, data, EVENT_LAG_S)
-rho, _ = A.split_half(data, ev_bounds, HALF_A, min(AR_ORDER, 2 * HALF_A // 3), rng=SEED, integration=INTEGRATION)
-print(f'split-half reliability of near-boundary d2 across ROIs (event boundaries): rho = {rho:.2f}')
+
+for name, b in THREADS.items():
+    rho, _ = A.split_half(data, b, HALF, AR_ORDER, rng=SEED, integration=INTEGRATION)
+    print(f'{name}: split-half reliability of near-boundary d2 across ROIs, rho = {rho:.2f}')
 ''')
 
 md(r'''
 ## The shared analysis
 
-Both threads call this. Each uses its own window half-width, and caps the AR order so that windows are at least three times longer than the model order. It computes the observed contrast, both nulls, one-sided permutation p-values with FDR across ROIs, and the control with the boundary-locked average response removed.
+Both threads call this, with `HALF` and `AR_ORDER`. It computes the observed contrast, both nulls, **two-sided** permutation p-values per ROI with FDR across ROIs, a two-sided group-level test of the median delta across ROIs against the null medians, and the control with the boundary-locked average response removed.
 ''')
 code(r'''
-def run_thread(name, bounds, half):
-    near, far = A.windows(bounds, data, half)
+def run_thread(name, bounds):
+    near, far = A.windows(bounds, data, HALF)
     n = min(len(near), len(far))
-    order = max(1, min(AR_ORDER, 2 * half // 3))
-    print(f'{name}: {len(bounds)} boundaries; windows of {2 * half} TRs; {len(near)} near and {len(far)} far '
-          f'(balanced to {n} each); AR order {order}')
+    print(f'{name}: {len(bounds)} boundaries; windows of {2 * HALF} TRs; {len(near)} near and {len(far)} far '
+          f'(balanced to {n} each); AR order {AR_ORDER}')
     if n < MIN_WINDOWS:
         print(f'  fewer than {MIN_WINDOWS} windows on one side: not run')
         return None
-    obs = A.contrast(data, bounds, half, order, integration=INTEGRATION, rng=SEED)
-    null_shift = A.null_deltas(data, bounds, 'shift', N_NULL, half, order, rng=SEED, integration=INTEGRATION)
-    null_phase = A.null_deltas(data, bounds, 'phase', N_NULL, half, order, rng=SEED + 1, integration=INTEGRATION)
-    cleaned = A.remove_boundary_response(data, bounds, half)
-    ctrl = A.contrast(data, bounds, half, order, ts=cleaned, integration=INTEGRATION, rng=SEED)
-    res = dict(half=half, order=order, n_windows=n, near=obs['near'], far=obs['far'], delta=obs['delta'], delta_no_evoked=ctrl['delta'],
-               p_shift=A.p_greater(obs['delta'], null_shift), p_phase=A.p_greater(obs['delta'], null_phase),
-               null_shift=null_shift, null_phase=null_phase, bounds=np.asarray(bounds))
-    res['q_shift'], res['q_phase'] = A.fdr_bh(res['p_shift']), A.fdr_bh(res['p_phase'])
+    obs = A.contrast(data, bounds, HALF, AR_ORDER, integration=INTEGRATION, rng=SEED)
+    null_shift = A.null_deltas(data, bounds, 'shift', N_NULL, HALF, AR_ORDER, rng=SEED, integration=INTEGRATION)
+    null_phase = A.null_deltas(data, bounds, 'phase', N_NULL, HALF, AR_ORDER, rng=SEED + 1, integration=INTEGRATION)
+    cleaned = A.remove_boundary_response(data, bounds, HALF)
+    ctrl = A.contrast(data, bounds, HALF, AR_ORDER, ts=cleaned, integration=INTEGRATION, rng=SEED)
+    res = dict(half=HALF, order=AR_ORDER, n_windows=n, near=obs['near'], far=obs['far'], delta=obs['delta'],
+               delta_no_evoked=ctrl['delta'], null_shift=null_shift, null_phase=null_phase,
+               bounds=np.asarray(bounds))
+    for k, null in (('shift', null_shift), ('phase', null_phase)):
+        res[f'p_{k}'] = A.p_two_sided(obs['delta'], null)
+        res[f'q_{k}'] = A.fdr_bh(res[f'p_{k}'])
+        res[f'group_median_{k}'], res[f'group_p_{k}'], _ = A.group_test(obs['delta'], null, data.valid)
     return res
 
 
@@ -219,15 +262,16 @@ def report(name, res):
         return
     v = data.valid
     d = res['delta'][v]
-    print(f"{name}: median delta {np.nanmedian(d):+.4f} bits/s; "
-          f"delta > 0 in {np.mean(d > 0):.0%} of ROIs; "
-          f"q < .05: {np.sum(res['q_shift'][v] < .05)} ROIs (shift null), "
-          f"{np.sum(res['q_phase'][v] < .05)} (phase null); "
-          f"median delta without evoked response {np.nanmedian(res['delta_no_evoked'][v]):+.4f}")
+    print(f"{name}: median delta {np.nanmedian(d):+.4f} bits/s; delta > 0 in {np.mean(d > 0):.0%} of ROIs; "
+          f"without the evoked response {np.nanmedian(res['delta_no_evoked'][v]):+.4f}")
+    for k in ('shift', 'phase'):
+        q = res[f'q_{k}'][v]
+        print(f"  {k} null: group median two-sided p = {res[f'group_p_{k}']:.3f}; ROIs at q < .05: "
+              f"{np.sum((q < .05) & (d > 0))} positive, {np.sum((q < .05) & (d < 0))} negative")
     nets = data.network()[v]
     fig, axs = plt.subplots(1, 2, figsize=(13, 3.5))
     u = list(dict.fromkeys(nets))
-    axs[0].boxplot([d[nets == n] for n in u], labels=u)
+    axs[0].boxplot([d[nets == n] for n in u], tick_labels=u)
     axs[0].axhline(0, c='k', lw=0.5); axs[0].set(ylabel='delta = d2 far - near (bits/s)', title=name)
     axs[1].hist(np.nanmedian(res['null_shift'][:, v], 1), 30, alpha=0.6, label='shift null')
     axs[1].hist(np.nanmedian(res['null_phase'][:, v], 1), 30, alpha=0.6, label='phase null')
@@ -240,47 +284,27 @@ def save(name, res):
     if res is None:
         return
     tag = f"{data.name}_{data.level}_{name}"
-    params = dict(HALF_A=HALF_A, HALF_B=HALF_B, MIN_WINDOWS=MIN_WINDOWS, EVENT_LAG_S=EVENT_LAG_S, AR_ORDER=AR_ORDER, N_NULL=N_NULL,
-                  INTEGRATION=INTEGRATION, SEED=SEED, N_ROIS=N_ROIS, FLAVOUR=FLAVOUR)
+    params = dict(HALF=HALF, HALF_MAX=HALF_MAX, MIN_WINDOWS=MIN_WINDOWS, EVENT_LAG_S=EVENT_LAG_S,
+                  lag_used=lag_used, AR_ORDER=AR_ORDER, N_NULL=N_NULL, INTEGRATION=INTEGRATION, SEED=SEED,
+                  N_ROIS=N_ROIS, FLAVOUR=FLAVOUR)
     np.savez_compressed(os.path.join(OUT_DIR, tag + '.npz'), labels=data.labels, params=str(params), **res)
     print('saved', os.path.join(OUT_DIR, tag + '.npz'))
 ''')
 
 md(r'''
 ## Thread A: event boundaries
-
-Annotated boundaries, moved into brain time by `EVENT_LAG_S`.
 ''')
 code(r'''
-res_A = run_thread('A_events', ev_bounds, HALF_A)
+res_A = run_thread('A_events', ev_bounds)
 report('Thread A: event boundaries', res_A)
 save('A_events', res_A)
 ''')
 
 md(r'''
 ## Thread B: neural state boundaries
-
-GSBS on the ROI x time matrix, fitted per run: global neural states across all ROIs. The boundaries are found in the brain data, so no lag is added. Fitting can take several minutes per run and is cached on Drive.
-
-Neural states are often shorter than the event windows allow: a far window needs at least `4 * half` TRs between two boundaries. With `HALF_B = None` the half-width is chosen as the largest that still leaves `MIN_WINDOWS` far windows, and printed.
-
-Local states (GSBS per region, one boundary set per ROI) come later: `A.contrast` already accepts a list of boundary arrays, one per ROI.
 ''')
 code(r'''
-cache = os.path.join(OUT_DIR, f'{data.name}_{data.level}_gsbs_bounds.npy')
-if os.path.exists(cache):
-    state_bounds = np.load(cache)
-else:
-    state_bounds, _ = A.gsbs_bounds(data, show_progress=True)
-    np.save(cache, state_bounds)
-print(f'{len(state_bounds)} neural state boundaries; median state length '
-      f'{np.median(np.diff(state_bounds)) * data.tr:.1f} s')
-''')
-code(r'''
-half_B = HALF_B or A.largest_half(state_bounds, data, HALF_A, MIN_WINDOWS)
-res_B = run_thread('B_states', state_bounds, half_B) if half_B else None
-if not half_B:
-    print('no half-width leaves enough far windows: states are too short for a near/far contrast')
+res_B = run_thread('B_states', state_bounds)
 report('Thread B: neural state boundaries', res_B)
 save('B_states', res_B)
 ''')
@@ -296,11 +320,37 @@ axs[0].set(xlabel='delta, event boundaries', ylabel='delta, neural state boundar
 from scipy.stats import spearmanr
 axs[0].set_title(f"across ROIs: rho = {spearmanr(res_A['delta'][v], res_B['delta'][v], nan_policy='omit')[0]:.2f}")
 
-# how many event boundaries have a neural state boundary within HALF_A TRs
-near_state = np.array([np.min(np.abs(state_bounds - b)) <= HALF_A for b in ev_bounds])
-axs[1].bar([f'event boundaries\nwith a state boundary\nwithin {HALF_A} TRs', 'without'],
-           [near_state.sum(), (~near_state).sum()])
+# how many event boundaries have a neural state boundary within HALF TRs, against shifted state boundaries
+near_state = np.array([np.min(np.abs(state_bounds - b)) <= HALF for b in ev_bounds])
+rng = np.random.default_rng(SEED)
+chance = [np.mean([np.min(np.abs(A.shift_bounds(state_bounds, data, rng.integers(2**31)) - b)) <= HALF
+                   for b in ev_bounds]) for _ in range(200)]
+axs[1].hist(chance, 20, color='0.7', label='state boundaries shifted')
+axs[1].axvline(near_state.mean(), c='k', label='observed')
+axs[1].set(xlabel=f'share of event boundaries with a state boundary within {HALF} TRs'); axs[1].legend()
 plt.tight_layout(); plt.show()
+''')
+
+md(r'''
+## Sensitivity to the AR order
+
+The observed delta of both threads at each order in `SENS_ORDERS` (no nulls), with the same windows. Orders above `2 * HALF - 2` leave too few samples per window and are skipped. If the sign or size of the effect depends on the order, the result at `AR_ORDER` should not be read on its own.
+''')
+code(r'''
+sens = {}
+use_orders = [o for o in SENS_ORDERS if o <= 2 * HALF - 2]
+for name, b in THREADS.items():
+    sens[name] = [np.nanmedian(A.contrast(data, b, HALF, o, integration=INTEGRATION, rng=SEED)['delta'][data.valid])
+                  for o in use_orders]
+    print(name, {o: round(float(m), 4) for o, m in zip(use_orders, sens[name])})
+fig, ax = plt.subplots(figsize=(5, 3.5))
+for name, m in sens.items():
+    ax.plot(use_orders, m, 'o-', label=name)
+ax.axhline(0, c='k', lw=0.5); ax.axvline(AR_ORDER, c='0.6', ls=':', label='AR_ORDER')
+ax.set(xlabel='AR order', ylabel='median delta across ROIs (bits/s)', xticks=use_orders); ax.legend()
+plt.show()
+np.save(os.path.join(OUT_DIR, f'{data.name}_{data.level}_order_sensitivity.npy'),
+        dict(orders=use_orders, HALF=HALF, **sens), allow_pickle=True)
 ''')
 
 md(r'''

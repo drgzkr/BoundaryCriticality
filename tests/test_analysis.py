@@ -105,3 +105,52 @@ def test_per_roi_bounds_are_accepted():
 def test_fdr_is_monotone_and_bounded():
     q = A.fdr_bh(np.array([0.01, 0.04, 0.03, 0.5, np.nan]))
     assert np.isnan(q[-1]) and np.all(q[:-1] <= 1) and q[0] <= q[1]
+
+
+def test_two_sided_p_catches_both_directions():
+    null = np.random.default_rng(0).normal(0, 1, (999, 3))
+    obs = np.array([5.0, -5.0, 0.0])
+    p = A.p_two_sided(obs, null)
+    assert p[0] < 0.01 and p[1] < 0.01 and p[2] > 0.5
+    assert np.all(A.p_greater(obs, null)[1] > 0.99)          # the one-sided test misses the negative one
+
+
+def test_group_test_two_sided():
+    rng = np.random.default_rng(1)
+    null = rng.normal(0, 0.01, (200, 50))
+    obs, p, _ = A.group_test(np.full(50, -0.05), null)
+    assert obs == -0.05 and p < 0.02
+
+
+def test_common_half_serves_every_boundary_set():
+    d, _ = synthetic(T=600, every=30)
+    dense = np.sort(np.r_[d.event_bounds, d.event_bounds + 8])      # shorter intervals
+    h = A.common_half([d.event_bounds, dense], d, 5, min_windows=10)
+    assert h >= 1
+    for b in (d.event_bounds, dense):
+        near, far = A.windows(b, d, h)
+        assert min(len(near), len(far)) >= 10
+    assert h <= A.largest_half(d.event_bounds, d, 5, 10)
+
+
+def test_interval_lengths_far_subset():
+    d, half = synthetic()
+    all_len, far_len = A.interval_lengths(d.event_bounds, d, half)
+    near, far = A.windows(d.event_bounds, d, half)
+    assert len(far_len) == len(far) and far_len.min() >= 4 * half
+
+
+def test_event_lag_default_respects_dataset():
+    d, _ = synthetic()
+    b0, lag0 = A.event_bounds_in_brain_time(d)
+    assert lag0 == A.DEFAULT_LAG_S
+    d.meta['event_lag_included_s'] = 4.5
+    b1, lag1 = A.event_bounds_in_brain_time(d)
+    assert lag1 == 0 and np.array_equal(b1, np.unique(d.event_bounds))
+    b2, lag2 = A.event_bounds_in_brain_time(d, lag_s=2.0)
+    assert lag2 == 2.0
+
+
+def test_onset_offset():
+    tsv = np.array([10, 30, 55, 80])
+    assert A.onset_offset(tsv + 2, tsv) == 2

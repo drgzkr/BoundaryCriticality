@@ -30,8 +30,13 @@ class BoundaryData:
     roi_ts: np.ndarray           # (n_rois, T), z-scored within each run, runs concatenated
     labels: np.ndarray           # (n_rois,) region names
     run_starts: list             # first TR of each run on the concatenated timeline
-    event_bounds: np.ndarray     # TR indices of annotated event boundaries (stimulus time, no lag added)
-    meta: dict = field(default_factory=dict)
+    event_bounds: np.ndarray     # TR indices of annotated event boundaries, as stored in the dataset
+    meta: dict = field(default_factory=dict)   # 'event_lag_included_s': lag already in event_bounds
+
+    @property
+    def event_lag_included_s(self):
+        """Haemodynamic lag (s) already contained in event_bounds; 0 means stimulus time."""
+        return float(self.meta.get('event_lag_included_s', 0.0))
 
     @property
     def T(self):
@@ -173,6 +178,9 @@ SF = dict(
     sub_native=('StudyForrest_Data/SingleSubject/non_hyperaligned/waligned_{sub}_ses-movie_task-movie'
                 '_run-{run}_space-T1w_desc-unsmDenoised_bold.nii'),
     event_tsv='Hippocampal_Director/StudyForrest_Annotations/events run{run}.tsv',
+    # The annotations dictionary already contains the 4.5 s lag: its boundaries are floor((t + 4.5) / 2)
+    # of the .tsv onsets t (2 to 3 TRs later), checked in the notebook run of 9 December 2026.
+    event_lag_included_s=4.5,
     gsbs_global_sub='Hippocampal_Director/StudyForrest_SingleSubGlobalGSBS_Results/GSBS_{sub}_run{run}Schaefer_400_ROIs.npy',
 )
 
@@ -195,7 +203,8 @@ def load_studyforrest(level='group', flavour='hyper', runs=SF['runs'], n_rois=40
         files = [drive / SF[key].format(sub=level, run=r) for r in runs]
     return from_niftis('StudyForrest', SF['tr'], files, studyforrest_event_onsets(runs, drive),
                        reference=drive / SF['reference'], n_rois=n_rois, level=level,
-                       meta=dict(runs=list(runs), flavour=flavour if level != 'group' else 'hyper'))
+                       meta=dict(runs=list(runs), flavour=flavour if level != 'group' else 'hyper',
+                                 event_lag_included_s=SF['event_lag_included_s']))
 
 
 # --------------------------------------------------------------------------------------------------
