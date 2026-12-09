@@ -151,3 +151,16 @@ def test_subject_summary_and_sign_flip(tmp_path):
     assert m > 0.9 and p < 0.02 and n == 8
     m, p, n = S.sign_flip(np.random.default_rng(0).normal(0, 1, (12, 3)))
     assert np.all(p > 0.01)
+
+
+def test_discover_subject_files(tmp_path):
+    from bcrit.data import discover_subject_files
+    for rel in ('hyperaligned/sub-01_movie_run-1_hyperaligned.nii', 'hyperaligned/sub-01_movie_run-2_hyperaligned.nii',
+                'non_hyperaligned/waligned_sub-02_ses-movie_task-movie_run-1_space-T1w_desc-unsmDenoised_bold.nii',
+                'loo_averages/hyperaligned/hyperaligned_sub-01_movie_run-1_loo-avg.nii', 'notes.txt', 'sub-03.nii'):
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text('x')
+    rows = discover_subject_files(tmp_path)
+    got = {(r['flavour'], r['subject'], r['run']) for r in rows}
+    assert got == {('hyper', 'sub-01', 1), ('hyper', 'sub-01', 2), ('native', 'sub-02', 1), ('hyper_loo', 'sub-01', 1)}

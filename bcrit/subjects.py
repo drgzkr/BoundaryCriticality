@@ -15,8 +15,9 @@ from . import data as D, analysis as A, peri as P
 SF_ALL_RUNS = (1, 2, 3, 4, 5, 6, 7, 8)
 
 
-def subject_data(sub, flavour='native', runs=SF_ALL_RUNS, n_rois=400, cache_dir=None, drive=D.DRIVE):
-    """One StudyForrest subject as BoundaryData, parcellated once and cached as a small .npz."""
+def subject_data(sub, flavour='native', runs=SF_ALL_RUNS, n_rois=400, cache_dir=None, drive=D.DRIVE, files=None):
+    """One StudyForrest subject as BoundaryData, parcellated once and cached as a small .npz. `files`:
+    one path per run (from data.discover_subject_files); default: the locations in data.SF."""
     f = None
     if cache_dir:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
@@ -25,7 +26,7 @@ def subject_data(sub, flavour='native', runs=SF_ALL_RUNS, n_rois=400, cache_dir=
             z = np.load(f, allow_pickle=True)
             return D.BoundaryData('StudyForrest', sub, float(z['tr']), z['roi_ts'], z['labels'],
                                   list(z['run_starts']), z['event_bounds'], z['meta'].item())
-    d = D.load('studyforrest', level=sub, flavour=flavour, runs=runs, n_rois=n_rois, drive=drive)
+    d = D.load('studyforrest', level=sub, flavour=flavour, runs=runs, n_rois=n_rois, drive=drive, files=files)
     if f is not None:
         np.savez_compressed(f, tr=d.tr, roi_ts=d.roi_ts, labels=d.labels, run_starts=d.run_starts,
                             event_bounds=d.event_bounds, meta=np.array(d.meta, dtype=object))

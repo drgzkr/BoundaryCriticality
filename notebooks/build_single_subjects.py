@@ -60,6 +60,9 @@ print('code from', REPO, '| commit', commit or 'unknown')
 
 md('## Parameters')
 code(r'''
+SUBJECT_DIR = None                   # a folder of single-subject run files, e.g.
+                                     # '/content/drive/My Drive/<folder>'; files are found by the sub-XX and
+                                     # run-N in their names. None: the default StudyForrest_Data locations
 SUBJECTS   = D.SF['subjects']        # or a few first, e.g. ['sub-01', 'sub-02']
 FLAVOUR    = 'native'                # 'native' (all 8 runs, matches the existing GSBS fits) or 'hyper'
 RUNS       = S.SF_ALL_RUNS if FLAVOUR == 'native' else D.SF['runs']
@@ -83,6 +86,27 @@ os.makedirs(SUMMARY_DIR, exist_ok=True)
 ''')
 
 md(r'''
+## The files
+
+With `SUBJECT_DIR` set, every file under it with a subject and a run in its name is listed, by flavour (hyperaligned if its path mentions it, otherwise native; leave-one-out averages are marked and not used). Check that the table shows the subjects and runs you expect before running the loop.
+''')
+code(r'''
+FILES = None
+if SUBJECT_DIR:
+    found = pd.DataFrame(D.discover_subject_files(SUBJECT_DIR))
+    if found.empty:
+        print('no files with sub-XX and run-N in their names under', SUBJECT_DIR)
+    else:
+        print(found.groupby(['flavour', 'subject']).run.apply(lambda r: ' '.join(map(str, sorted(r)))).to_string())
+        use = found[found.flavour == FLAVOUR]
+        FILES = {s: g.set_index('run').path.to_dict() for s, g in use.groupby('subject')}
+        missing = {s: [r for r in RUNS if r not in FILES.get(s, {})] for s in SUBJECTS}
+        missing = {s: m for s, m in missing.items() if m}
+        if missing:
+            print('subjects missing runs (skipped):', missing)
+''')
+
+md(r'''
 ## Per subject
 
 Each subject: load (cached), event boundaries (the StudyForrest annotations already contain the lag), state boundaries (existing fits or new ones, cached), summary (saved). A subject whose files are missing is skipped with a message.
@@ -96,7 +120,10 @@ for sub in SUBJECTS:
         print(f'{sub}: loaded saved summary')
         continue
     try:
-        d = S.subject_data(sub, FLAVOUR, RUNS, N_ROIS, cache_dir=CACHE_DIR)
+        files = None
+        if FILES is not None:
+            files = [FILES[sub][r] for r in RUNS]          # KeyError if a run is missing: skipped below
+        d = S.subject_data(sub, FLAVOUR, RUNS, N_ROIS, cache_dir=CACHE_DIR, files=files)
     except Exception as err:
         print(f'{sub}: skipped, could not load ({err})')
         continue

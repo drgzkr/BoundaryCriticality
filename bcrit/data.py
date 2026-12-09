@@ -185,6 +185,31 @@ SF = dict(
 )
 
 
+def discover_subject_files(root, exts=('.nii', '.nii.gz', '.npy')):
+    """Find single-subject run files anywhere under `root` by the subject and run in their names
+    (sub-01 / sub01, run-1 / run1 / run_1). Returns a DataFrame-like list of dicts with subject, run,
+    flavour ('hyper' if the path mentions hyperalignment, otherwise 'native') and path, sorted.
+    Files without both a subject and a run in their name are ignored."""
+    import re
+    root = Path(root)
+    out = []
+    for f in root.rglob('*'):
+        name = f.name.lower()
+        if not f.is_file() or not name.endswith(exts):
+            continue
+        ms = re.search(r'sub[-_]?(\d+)', name)
+        mr = re.search(r'run[-_]?(\d+)', name)
+        if not (ms and mr):
+            continue
+        rel = str(f.relative_to(root)).lower()
+        flavour = 'hyper' if ('hyper' in rel and 'non_hyper' not in rel and 'non-hyper' not in rel
+                              and 'nonhyper' not in rel) else 'native'
+        if 'loo' in rel:
+            flavour += '_loo'
+        out.append(dict(subject=f'sub-{int(ms.group(1)):02d}', run=int(mr.group(1)), flavour=flavour, path=str(f)))
+    return sorted(out, key=lambda r: (r['flavour'], r['subject'], r['run']))
+
+
 def studyforrest_event_onsets(runs, drive=DRIVE):
     """Event boundary TRs per run from the annotations dictionary (non-zero entries of 'event')."""
     ann = np.load(drive / SF['annotations'], allow_pickle=True).item()
@@ -192,17 +217,23 @@ def studyforrest_event_onsets(runs, drive=DRIVE):
 
 
 @register('studyforrest')
-def load_studyforrest(level='group', flavour='hyper', runs=SF['runs'], n_rois=400, drive=DRIVE):
+def load_studyforrest(level='group', flavour='hyper', runs=SF['runs'], n_rois=400, drive=DRIVE, files=None):
     """level 'group': the group-averaged hyperaligned arrays used in the Flipping paper.
-    level 'sub-XX': one subject, flavour 'hyper' (hyperaligned) or 'native'."""
+    level 'sub-XX': one subject, flavour 'hyper' (hyperaligned) or 'native'. `files` (one path per run,
+    in the order of `runs`) overrides the default locations, e.g. from discover_subject_files."""
     drive = Path(drive)
-    if level == 'group':
+    if files is not None:
+        files = [Path(f) for f in files]
+    elif level == 'group':
         files = [drive / SF['group_hyper'].format(run=r) for r in runs]
     else:
         key = 'sub_hyper' if flavour == 'hyper' else 'sub_native'
         files = [drive / SF[key].format(sub=level, run=r) for r in runs]
+    # the atlas is resampled to the subject's own first run when it is a NIfTI, in case single-subject
+    # files are not on the group grid; the group arrays (.npy) need the group reference image
+    ref = files[0] if level != 'group' and not str(files[0]).endswith('.npy') else drive / SF['reference']
     return from_niftis('StudyForrest', SF['tr'], files, studyforrest_event_onsets(runs, drive),
-                       reference=drive / SF['reference'], n_rois=n_rois, level=level,
+                       reference=ref, n_rois=n_rois, level=level,
                        meta=dict(runs=list(runs), flavour=flavour if level != 'group' else 'hyper',
                                  event_lag_included_s=SF['event_lag_included_s']))
 
