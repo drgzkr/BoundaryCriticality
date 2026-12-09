@@ -4,8 +4,6 @@ Are brain dynamics closer to criticality around event boundaries and neural stat
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/drgzkr/BoundaryCriticality/blob/main/notebooks/boundary_criticality.ipynb)
 
-The repository is private. Colab opens the notebook after you authorise GitHub in its dialog, and the setup cell clones the code with a token saved as the Colab secret `GITHUB_TOKEN` (or uses a copy at `My Drive/BoundaryCriticality` if one exists).
-
 Project notes (question, plan, decisions, log): Obsidian vault, `Projects/BoundaryCriticality/`.
 
 ## What is here
