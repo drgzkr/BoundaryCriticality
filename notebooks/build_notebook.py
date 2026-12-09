@@ -227,16 +227,24 @@ The measure was built on spike counts in 40 ms bins. Two checks before trusting 
 2. **Split-half reliability.** Near-boundary d2 from two random halves of the boundaries, correlated across ROIs, for each thread.
 ''')
 code(r'''
+# One simulation is noisy at short windows, so the rank correlation is reported over several seeds and
+# for order 1 as well as AR_ORDER. In the first runs, order 1 ordered the time constants after the HRF
+# in every seed, while orders 2 and 3 from 8-TR windows did not (rho from -0.5 to 1).
+n_win = min(len(A.windows(b, data, HALF, FAR_GAP)[1]) for b in THREADS.values())
+for o in sorted({1, AR_ORDER}):
+    rw = [A.feasibility_sim(tr=data.tr, order=o, rng=k)['rho_bold'] for k in range(5)]
+    rp = [A.feasibility_sim(tr=data.tr, order=o, window_s=2 * HALF * data.tr, n_windows=n_win, rng=k)['rho_bold']
+          for k in range(5)]
+    print(f'order {o}: rho after HRF over 5 seeds, whole series {np.round(rw, 2)}; '
+          f'{n_win} pooled windows of {2 * HALF} TRs {np.round(rp, 2)}')
 sim_whole = A.feasibility_sim(tr=data.tr, order=AR_ORDER)
-sim_win = A.feasibility_sim(tr=data.tr, order=AR_ORDER, window_s=2 * HALF * data.tr, n_windows=60)
-print(f"whole series: rho sampled {sim_whole['rho_sampled']:.2f}, after HRF {sim_whole['rho_bold']:.2f}")
-print(f"60 pooled windows of {2 * HALF} TRs: rho sampled {sim_win['rho_sampled']:.2f}, after HRF {sim_win['rho_bold']:.2f}")
+sim_win = A.feasibility_sim(tr=data.tr, order=AR_ORDER, window_s=2 * HALF * data.tr, n_windows=n_win)
 
 fig, ax = plt.subplots(figsize=(5, 3.5))
 for res, ls, lab in ((sim_whole, '-', 'whole series'), (sim_win, '--', 'pooled windows')):
     ax.plot(res['taus'], res['d2_sampled'], 'o' + ls, c='C0', label=f'neural, {lab}')
     ax.plot(res['taus'], res['d2_bold'], 's' + ls, c='C1', label=f'BOLD, {lab}')
-ax.set(xscale='log', xlabel='neural time constant (s)', ylabel='d2 (bits/s)')
+ax.set(xscale='log', xlabel='neural time constant (s)', ylabel='d2 (bits/s)', title=f'one seed, AR order {AR_ORDER}')
 ax.legend(fontsize=7); plt.show()
 
 for name, b in THREADS.items():
